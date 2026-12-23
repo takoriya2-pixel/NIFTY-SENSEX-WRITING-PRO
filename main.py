@@ -1,4 +1,5 @@
-import os, time, threading, logging, math
+import os, time, threading, logging, math, sqlite3, json
+from contextlib import contextmanager
 from datetime import datetime, date, timedelta, time as dt_time
 from zoneinfo import ZoneInfo
 from typing import Optional
@@ -15,6 +16,113 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 _state = {"access_token": None, "user": None, "instruments": {}, "last": {}, "last_updated": None, "market_cache": {}}
 _IST = ZoneInfo("Asia/Kolkata")
+_DB_PATH = os.getenv("SIGNAL_DB_PATH", "signals.db")
+
+
+@contextmanager
+def _db():
+    conn = sqlite3.connect(_DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _init_db():
+    with _db() as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS signals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, market_date TEXT NOT NULL,
+            symbol TEXT NOT NULL, expiry TEXT NOT NULL, action TEXT NOT NULL, option_symbol TEXT NOT NULL,
+            strike REAL NOT NULL, entry REAL NOT NULL, stop_loss REAL NOT NULL, target1 REAL NOT NULL,
+            target2 REAL NOT NULL, high_water REAL NOT NULL, trailing_stop REAL NOT NULL,
+            status TEXT NOT NULL DEFAULT 'OPEN', exit_price REAL, exit_reason TEXT,
+            agent_scores TEXT NOT NULL, confidence INTEGER NOT NULL,
+            UNIQUE(market_date, symbol, expiry, action, option_symbol)
+        )""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_signals_date ON signals(market_date)")
+
+
+_init_db()
+
+
+def _track_signal(symbol, expiry, agent):
+    """Persist one paper signal per contract/day and update outcomes from subsequent live quotes."""
+    with _db() as conn:
+        # Update open paper trades from current live premium; trail to entry after T1.
+        open_rows = conn.execute("SELECT * FROM signals WHERE status IN ('OPEN','TARGET_1') AND symbol=?", (symbol,)).fetchall()
+        for row in open_rows:
+            try:
+                quote = kite_client().ltp([row['option_symbol']]).get(row['option_symbol'], {})
+                ltp = float(quote.get('last_price') or 0)
+                if ltp <= 0:
+                    continue
+                entry = float(row['entry']); high = max(float(row['high_water']), ltp)
+                trail = float(row['trailing_stop'])
+                if row['status'] == 'TARGET_1':
+                    trail = max(trail, entry)  # protect at least breakeven after T1
+                else:
+                    risk = max(entry - float(row['stop_loss']), entry * .01)
+                    trail = max(trail, high - risk)
+                reason = None
+                if ltp <= trail:
+                    reason = 'TRAILING_STOP' if trail > float(row['stop_loss']) else 'STOP_LOSS'
+                elif ltp >= float(row['target2']):
+                    reason = 'TARGET_2'
+                elif ltp >= float(row['target1']) and row['status'] == 'OPEN':
+                    conn.execute("UPDATE signals SET high_water=?, trailing_stop=?, status='TARGET_1' WHERE id=?", (high, max(trail, entry), row['id']))
+                    continue
+                if reason:
+                    conn.execute("UPDATE signals SET high_water=?, trailing_stop=?, status=?, exit_price=?, exit_reason=? WHERE id=?",
+                                 (high, trail, reason, ltp, reason, row['id']))
+                else:
+                    conn.execute("UPDATE signals SET high_water=?, trailing_stop=? WHERE id=?", (high, trail, row['id']))
+            except Exception:
+                logging.exception('Paper signal outcome update failed')
+        if agent.get('action') not in ('BUY CE', 'BUY PE') or not agent.get('option_symbol'):
+            return
+        conn.execute("""INSERT OR IGNORE INTO signals
+            (created_at,market_date,symbol,expiry,action,option_symbol,strike,entry,stop_loss,target1,target2,high_water,trailing_stop,agent_scores,confidence)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (_market_now().isoformat(timespec='seconds'), _market_today().isoformat(), symbol, expiry,
+             agent['action'], agent['option_symbol'], float(agent['strike']), float(agent['entry']),
+             float(agent['stop_loss']), float(agent['target1']), float(agent['target2']), float(agent['entry']), float(agent['stop_loss']),
+             json.dumps(agent.get('agent_scores', {})), int(agent.get('strength', 0))))
+
+
+def _performance_summary():
+    with _db() as conn:
+        rows = conn.execute("SELECT status, COUNT(*) AS n FROM signals GROUP BY status").fetchall()
+        by_status = {r['status']: r['n'] for r in rows}
+        recent = conn.execute("SELECT id,created_at,symbol,action,strike,entry,stop_loss,target1,target2,status,exit_price,exit_reason,confidence,agent_scores FROM signals ORDER BY id DESC LIMIT 50").fetchall()
+        total = sum(by_status.values())
+        closed = sum(v for k,v in by_status.items() if k not in ('OPEN','TARGET_1'))
+        wins = by_status.get('TARGET_2', 0)
+        agent_rows = conn.execute("SELECT agent_scores, status FROM signals WHERE status NOT IN ('OPEN','TARGET_1')").fetchall()
+        agent_stats = {"market": {"signals": 0, "positive": 0}, "momentum": {"signals": 0, "positive": 0}, "writing": {"signals": 0, "positive": 0}}
+        for row in agent_rows:
+            try:
+                scores = json.loads(row["agent_scores"] or "{}")
+            except (TypeError, ValueError):
+                scores = {}
+            positive = row["status"] == "TARGET_2"
+            for key, label in (("market", "market"), ("momentum", "momentum"), ("writing", "writing")):
+                if label in scores:
+                    agent_stats[key]["signals"] += 1
+                    agent_stats[key]["positive"] += int(positive)
+        for item in agent_stats.values():
+            item["observed_hit_rate_pct"] = round(item["positive"] / item["signals"] * 100, 1) if item["signals"] else None
+        return {"total": total, "agent_stats": agent_stats, "open": by_status.get('OPEN',0), "target1": by_status.get('TARGET_1',0),
+                "target2": by_status.get('TARGET_2',0), "stop_loss": by_status.get('STOP_LOSS',0) + by_status.get('TRAILING_STOP',0),
+                "trailing_stop": by_status.get('TRAILING_STOP',0),
+                "closed": closed, "observed_win_rate_pct": round(wins/closed*100,1) if closed else None,
+                "recent": [dict(r) for r in recent],
+                "method_note": "Live paper tracking from quote polls only; not historical backtesting. Agent hit rates are observational breakdowns of signals where that agent score was recorded, not causal proof. Poll gaps/slippage can change real fills and outcomes."}
+
 
 def _market_now():
     return datetime.now(_IST)
@@ -177,12 +285,22 @@ def _technical_analysis(candles):
         demand_near = abs(c1-demand) <= max(atr * 0.45, 1)
         supply_near = abs(supply-c1) <= max(atr * 0.45, 1)
         avgvol = sum(vols[-20:]) / 20
+        volume_ratio = vols[-1] / avgvol if avgvol else 0
+        # Wick rejection and breakout follow-through filters.
+        bullish_rejection = lower_wick >= max(body * 1.5, candle_range * .35) and c1 >= l1 + candle_range * .60
+        bearish_rejection = upper_wick >= max(body * 1.5, candle_range * .35) and c1 <= l1 + candle_range * .40
+        false_breakout = (h1 > prev_high and c1 <= prev_high) or (l1 < prev_low and c1 >= prev_low)
         return {"ready": True, "last": c1, "previous": closes[-2], "ema9": ema9, "ema20": ema20, "ema50": ema50,
                 "ema_bull": ema_bull, "ema_bear": ema_bear, "rsi": rsi, "macd": macd, "macd_signal": sig,
                 "vwap": vwap, "atr": atr, "bb_upper": upper, "bb_lower": lower, "trend": trend,
                 "breakout": breakout, "demand": round(demand, 2), "supply": round(supply, 2),
                 "demand_near": demand_near, "supply_near": supply_near, "volume": vols[-1],
-                "avg_volume": avgvol, "volume_ratio": vols[-1] / avgvol if avgvol else 0,
+                "avg_volume": avgvol, "volume_ratio": volume_ratio,
+                "volume_spike": volume_ratio >= 1.5, "bullish_rejection": bullish_rejection,
+                "bearish_rejection": bearish_rejection, "false_breakout": false_breakout,
+                "candle_body_pct": round(body / candle_range * 100, 1),
+                "upper_wick_pct": round(upper_wick / candle_range * 100, 1),
+                "lower_wick_pct": round(lower_wick / candle_range * 100, 1),
                 "candle_direction": "UP" if c1 > o1 else "DOWN" if c1 < o1 else "FLAT",
                 "candle_pattern": candle_pattern}
     except (KeyError, TypeError, ValueError, ZeroDivisionError):
@@ -218,7 +336,7 @@ def _greeks_iv(premium, spot, strike, expiry, kind):
 
 def _get_hidden_market_context(k, index_key, spot):
     cached = _state["market_cache"].get(index_key)
-    if cached and time.time() - cached["at"] < 60:
+    if cached and time.time() - cached["at"] < 30:
         return cached["data"]
     ctx={"ta":{"ready":False},"ta15":{"ready":False},"vix":None,"candles":0,"candles5":[],"candles15":[]}
     try:
@@ -584,25 +702,57 @@ def chain(symbol: str = "NIFTY"):
         combined_score = int(round(sum(scores) / len(scores)))
     else:
         selected_score, combined_score = 0, 0
+    # Strict confirmation gate: missing data is a WAIT, never an inferred BUY.
+    selected_ta = ta
+    selected_ta15 = ta15
+    expected_candle = "UP" if agreed == "CE" else "DOWN"
+    candle_ok = bool(selected_ta.get("ready") and selected_ta15.get("ready") and
+                     selected_ta.get("candle_direction") == expected_candle and
+                     selected_ta15.get("candle_direction") == expected_candle and
+                     not (selected_ta.get("bearish_rejection") if agreed == "CE" else selected_ta.get("bullish_rejection")) and
+                     not selected_ta.get("false_breakout"))
+    volume_ok = bool(selected_ta.get("volume_ratio", 0) >= 1.0 and selected_ta15.get("volume_ratio", 0) >= 0.8 and
+                     selected_option and selected_option.get("volume_delta") is not None and
+                     selected_option.get("volume_activity_ratio", 0) >= 0.15)
+    oi_ok = bool(selected_option and (selected_option.get("unwinding") or
+                  (selected_option.get("doi") is not None and selected_option.get("doi") <= 0 and selected_option.get("pct", 0) >= .35)))
+    premium_ok = bool(selected_option and selected_option.get("pct", 0) >= .35 and selected_option.get("spread_pct") is not None and selected_option.get("spread_pct") <= 2.0)
+    volatility_ok = bool(vix is not None and vix <= 30 and ta.get("atr", 0) and ta.get("atr") > 0)
+    confirmations = {"trend_5m_15m": bool(multi_bull if agreed == "CE" else multi_bear),
+                     "candle_5m_15m": candle_ok, "volume": volume_ok, "oi": oi_ok,
+                     "premium_and_spread": premium_ok, "volatility": volatility_ok}
+    all_confirmations = all(confirmations.values())
     if (agreed and selected_option and agent1_score >= 60 and agent2_score >= 60 and
-            agent3_score >= 60 and selected_score >= 60 and combined_score >= 70):
+            agent3_score >= 60 and selected_score >= 60 and combined_score >= 70 and all_confirmations):
+        entry_price = float(selected_option["ltp"])
+        delta_abs = abs(float((selected_option.get("greeks") or {}).get("delta") or .5))
+        premium_atr = max(entry_price * .08, float(ta.get("atr") or 0) * delta_abs * .8)
+        vix_factor = min(1.5, max(.85, float(vix) / 18.0))
+        risk_per_unit = min(entry_price * .35, max(entry_price * .08, premium_atr * 1.2 * vix_factor))
+        dynamic_sl = round(max(entry_price * .50, entry_price - risk_per_unit), 2)
+        risk_amount = max(entry_price - dynamic_sl, entry_price * .01)
+        dynamic_t1 = round(entry_price + risk_amount * 1.5, 2)
+        dynamic_t2 = round(entry_price + risk_amount * 2.5, 2)
         agent = {"action": "BUY CE" if agreed == "CE" else "BUY PE", "strike": selected_option["strike"],
                  "option": agreed, "ltp": selected_option["ltp"], "strength": combined_score,
                  "agent_scores": {"market": agent1_score, "momentum": agent2_score, "writing": agent3_score, "option": selected_score},
                  "premium_change": selected_option["dp"], "premium_change_pct": selected_option["pct"],
                  "volume": selected_option["volume"], "doi": selected_option["doi"],
-                 "reason": "तीनों Agents की Balanced confirmation मिली। " + agent3_reason,
+                 "option_symbol": f"{('NFO' if symbol == 'NIFTY' else 'BFO')}:{selected_option['symbol']}",
+                 "confirmations": confirmations,
+                 "reason": "तीनों Agents और सभी छह market-quality confirmations मिले। " + agent3_reason,
                  "risk": "Rule-based confirmation only. Verify live spread, liquidity and current market conditions; no guaranteed move.",
                  "entry": round(float(selected_option["ltp"]), 2),
-                 "stop_loss": round(float(selected_option["ltp"]) * 0.80, 2),
-                 "target1": round(float(selected_option["ltp"]) * 1.30, 2),
-                 "target2": round(float(selected_option["ltp"]) * 1.50, 2),
-                 "risk_model": "Indicative plan: 20% premium stop; targets +30% and +50%. Recalculate from actual fill; not guaranteed."}
+                 "stop_loss": dynamic_sl, "target1": dynamic_t1, "target2": dynamic_t2,
+                 "trailing_stop_initial": dynamic_sl,
+                 "risk_model": f"ATR/Delta/VIX-based indicative plan; risk ₹{risk_amount:.2f} per premium unit, T1 1.5R, T2 2.5R. Trail only after price advances; recalculate from actual fill."}
     else:
         agent = {"action": "WAIT – NO TRADE", "strength": combined_score,
                  "agent_scores": {"market": agent1_score, "momentum": agent2_score, "writing": agent3_score, "option": selected_score},
-                 "reason": "तीनों Agents की दिशा और minimum score की पूरी confirmation अभी नहीं मिली।",
-                 "risk": "Confirmation आने तक trade न लें; scores probability of profit नहीं हैं."}
+                 "reason": "तीनों Agents की दिशा, minimum score और छह market-quality confirmations सभी पूरे नहीं हुए।",
+                 "confirmations": confirmations,
+                 "missing_confirmations": [k for k,v in confirmations.items() if not v],
+                 "risk": "Confirmation आने तक WAIT; scores probability of profit नहीं हैं."}
 
     all_chain_rows=sorted(grouped.values(),key=lambda x:x["strike"])
     # Color state for visible strike premiums: writing pressure / unwinding / neutral.
@@ -629,6 +779,11 @@ def chain(symbol: str = "NIFTY"):
         "consensus":"BUY CE" if agreed=="CE" else "BUY PE" if agreed=="PE" else "WAIT – NO TRADE",
         "expiry_focus":expiry_focus,"expiry_mode":"ADAPTIVE","expiry_multiplier":expiry_multiplier,
         "expiry_weekday":expiry_weekday,"expiry_schedule_note":expiry_schedule_note}
+    agent["confidence_label"] = "Rule-based confidence /100 — not probability of profit"
+    agent["confidence_components"] = {"market_agent": agent1_score, "momentum_agent": agent2_score,
+                                       "writing_agent": agent3_score, "option_strength": selected_score,
+                                       "all_confirmations_passed": all_confirmations}
+    _track_signal(symbol, expiry, agent)
     agent["details"] = [
         f"Agent 1 – Market Direction: {agent1_side or 'WAIT'}; {agent1_reason}",
         f"Agent 2 – Premium Momentum: {agent2_side or 'WAIT'}; {agent2_reason}",
@@ -649,11 +804,20 @@ def chain(symbol: str = "NIFTY"):
     return {"symbol":symbol,"expiry":expiry,"spot":spot,"atm":atm,"step":step,"visible_strikes":len(chain_rows),"rows":chain_rows,"agent":agent,
             "top_ce_writing":sorted(top_ce,reverse=True)[:3],"top_pe_writing":sorted(top_pe,reverse=True)[:3],"fresh_ce_writing":fresh_ce,"fresh_pe_writing":fresh_pe,"quick_move_watch":quick_watch,
             "writing_summary":{"call_pressure":ce_write_pressure,"put_pressure":pe_write_pressure,"call_unwinding":ce_unwind_pressure,"put_unwinding":pe_unwind_pressure,"expiry_focus":expiry_focus,"expiry_weekday":expiry_weekday,"expiry_schedule_note":expiry_schedule_note},
-            "market_context":{"trend_5m":trend,"trend_15m":trend15,"demand":ta.get("demand"),"supply":ta.get("supply"),"demand_near":ta.get("demand_near"),"supply_near":ta.get("supply_near"),"breakout":ta.get("breakout"),"rsi_5m":ta.get("rsi"),"macd_5m":ta.get("macd"),"macd_signal_5m":ta.get("macd_signal"),"ema9_5m":ta.get("ema9"),"ema20_5m":ta.get("ema20"),"ema50_5m":ta.get("ema50"),"vwap_5m":ta.get("vwap"),"atr_5m":ta.get("atr"),"bb_upper_5m":ta.get("bb_upper"),"bb_lower_5m":ta.get("bb_lower"),"volume_ratio_5m":ta.get("volume_ratio"),"india_vix":vix},
+            "market_context":{"trend_5m":trend,"trend_15m":trend15,"demand":ta.get("demand"),"supply":ta.get("supply"),"demand_near":ta.get("demand_near"),"supply_near":ta.get("supply_near"),"breakout":ta.get("breakout"),"rsi_5m":ta.get("rsi"),"macd_5m":ta.get("macd"),"macd_signal_5m":ta.get("macd_signal"),"ema9_5m":ta.get("ema9"),"ema20_5m":ta.get("ema20"),"ema50_5m":ta.get("ema50"),"vwap_5m":ta.get("vwap"),"atr_5m":ta.get("atr"),"bb_upper_5m":ta.get("bb_upper"),"bb_lower_5m":ta.get("bb_lower"),"volume_ratio_5m":ta.get("volume_ratio"),"volume_ratio_15m":ta15.get("volume_ratio"),
+                            "volume_spike_5m":ta.get("volume_spike"),"volume_spike_15m":ta15.get("volume_spike"),
+                            "candle_pattern_5m":ta.get("candle_pattern"),"candle_pattern_15m":ta15.get("candle_pattern"),
+                            "false_breakout_5m":ta.get("false_breakout"),"bullish_rejection_5m":ta.get("bullish_rejection"),
+                            "bearish_rejection_5m":ta.get("bearish_rejection"),"atr_15m":ta15.get("atr"),"india_vix":vix},
             "candles":{"5m":market_ctx.get("candles5",[]),"15m":market_ctx.get("candles15",[])},"updated":_state["last_updated"],
             "analysis_status":{"candles_loaded":market_ctx.get("candles",0),"indicators_ready":bool(ta.get("ready")),"india_vix_available":bool(vix),"greeks_iv_calculated":sum(1 for row in grouped.values() for side in ("CE","PE") if row.get(side) and row[side].get("iv") is not None)},
             "note":"Three rule-based agents use balanced scoring and unanimous direction agreement. Expiry-day writing/unwinding pressure receives adaptive weighting. OI writing/unwinding is inferred from changes between quote polls, not confirmed exchange classification; first poll is a baseline. Scores are not probability or guaranteed accuracy. No orders are placed."}
 
+
+
+@app.get("/api/performance")
+def performance():
+    return _performance_summary()
 
 
 @app.post("/api/logout")
@@ -672,22 +836,30 @@ HTML = r"""<!doctype html><html lang="hi"><head><meta charset="utf-8"><meta name
 <div class="bar"><select id="symbol" onchange="loadChain()"><option>NIFTY</option><option>SENSEX</option></select><button class="primary" onclick="loadChain()">↻ Refresh</button><button onclick="installApp()">＋ Install App</button></div>
 <div class="section">🤖 आपकी BUY सलाह</div><div id="agent" class="agent"><small>BUY-ONLY MARKET AGENT</small><div class="signal yellow">WAIT – NO TRADE</div><p>Live data का इंतजार है।</p></div>
 <div class="spotbox"><div class="tile"><span>LIVE INDEX PRICE</span><b id="spot">—</b></div><div class="tile"><span>ATM STRIKE PRICE</span><b id="atm">—</b></div></div>
+<div class="section">🧪 Confirmation और Confidence</div><div id="confirmations" class="detail">Live analysis का इंतजार…</div>
+<div class="section">📊 Signal Performance / Paper Backtest</div><div id="performance" class="detail">अभी कोई recorded signal नहीं।</div>
 <div class="section">📍 केवल ATM के 5 ऊपर और 5 नीचे Strike</div><div class="muted">CE और PE का मौजूदा premium दिखेगा। बाकी पूरा डेटा Agent अंदर analyse करेगा।</div>
 <div class="tablewrap"><table><thead><tr><th>STRIKE</th><th>CE PREMIUM</th><th>PE PREMIUM</th></tr></thead><tbody id="strikes"><tr><td colspan="3">Zerodha data का इंतजार…</td></tr></tbody></table></div>
 <div class="legend">रंग: 🔴 Writing बन रही है · 🟢 Writing कटने/Unwinding के संकेत · ⚪ स्पष्ट संकेत नहीं</div>
 <div id="status" class="status">Zerodha से connect करें।</div>
-<div class="notice">महत्वपूर्ण: Agent सभी उपलब्ध current-expiry strikes और hidden market data scan करता है। Screen पर spot, ATM ±5 strikes और CE/PE premiums दिखते हैं। तीन Agents की unanimous सहमति के बिना BUY नहीं दिखेगा। OI writing/unwinding अनुमान है, पक्का exchange classification नहीं। Greeks/IV model estimates हैं। Strength score profit की probability या accuracy नहीं है। यह dashboard order place नहीं करता।</div>
+<div class="notice">महत्वपूर्ण: Agent सभी उपलब्ध current-expiry strikes और hidden market data scan करता है। Screen पर spot, ATM ±5 strikes और CE/PE premiums दिखते हैं। तीन Agents और trend/candle/volume/OI/premium/volatility confirmations के बिना BUY नहीं दिखेगा। Dynamic risk levels ATR/Delta/VIX estimates हैं। OI writing/unwinding अनुमान है, पक्का exchange classification नहीं। Performance panel live paper-signal tracking है, historical backtest नहीं; observed hit rate भविष्य की accuracy की गारंटी नहीं। यह dashboard order place नहीं करता।</div>
 </main><script>
 let deferredPrompt=null;window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();deferredPrompt=e});function connect(){location.href='/login'}
 async function loadStatus(){try{let s=await(await fetch('/api/status')).json();document.getElementById('login').textContent=s.logged_in?'Zerodha connected: '+(s.user||'OK'):'Not connected';if(s.logged_in)loadChain()}catch(e){document.getElementById('login').textContent='Server not ready'}}
 function fmt(v){return v===null||v===undefined?'—':Number(v).toLocaleString('en-IN',{maximumFractionDigits:2})}
 function safe(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 async function loadChain(){let sym=document.getElementById('symbol').value;document.getElementById('status').textContent='Agent full option-chain + trend + indicators scan कर रहा है…';try{let res=await fetch('/api/chain?symbol='+sym),d=await res.json();if(!res.ok)throw Error(d.detail||'Live data load नहीं हुआ');document.getElementById('spot').textContent=fmt(d.spot);document.getElementById('atm').textContent=fmt(d.atm);let rows=d.rows||[];document.getElementById('strikes').innerHTML=rows.map(r=>{let ce=r.CE||{},pe=r.PE||{};let cls=o=>o.signal_color==='red'?'premium-red':o.signal_color==='green'?'premium-green':'premium-neutral';return `<tr class="${Number(r.strike)===Number(d.atm)?'atm':''}"><td><b>${fmt(r.strike)}</b></td><td><span class="${cls(ce)}">₹${fmt(ce.ltp)}</span></td><td><span class="${cls(pe)}">₹${fmt(pe.ltp)}</span></td></tr>`}).join('')||'<tr><td colspan="3">Strike data unavailable</td></tr>';
-let a=d.agent||{},box=document.getElementById('agent');let buy=a.action==='BUY CE'||a.action==='BUY PE';let mc=d.market_context||{};let trend=mc.trend_5m||'UNCERTAIN';let trend15=mc.trend_15m||'UNCERTAIN';box.className='agent'+(buy?' go':'');box.innerHTML=`<small>BUY-ONLY SIGNAL · ${sym} · ${safe(d.expiry||'')}</small><div class="signal ${buy?'green':'yellow'}">${buy?'🟢':'⏸'} ${safe(a.action||'WAIT – NO TRADE')}</div>${buy?`<p><b>Option:</b> ${fmt(a.strike)} ${safe(a.option||'')} &nbsp; <b>Entry premium:</b> ₹${fmt(a.entry??a.ltp)}</p><div class="spotbox"><div class="tile"><span>STOP LOSS</span><b>₹${fmt(a.stop_loss)}</b></div><div class="tile"><span>TARGET 1</span><b>₹${fmt(a.target1)}</b></div><div class="tile"><span>TARGET 2</span><b>₹${fmt(a.target2)}</b></div><div class="tile"><span>RISK PLAN</span><b style="font-size:14px">20% SL · +30% / +50%</b></div></div><p class="muted">${safe(a.risk_model||'Indicative premium-based levels. Verify live fill and spread.')}</p>`:''}<div class="detail"><b>Market Trend</b><p>5 मिनट: <b>${safe(trend)}</b> &nbsp; | &nbsp; 15 मिनट: <b>${safe(trend15)}</b></p><b>Signal का सार</b><p>${safe(a.reason||'तीनों analysis checks में एक दिशा की पर्याप्त पुष्टि नहीं मिली।')}</p><b>जोखिम सूचना</b><p>${safe(a.risk||'Confirmation आने तक trade न लें।')}</p></div>`;
+let a=d.agent||{},box=document.getElementById('agent');let buy=a.action==='BUY CE'||a.action==='BUY PE';
+let cf=a.confirmations||{};document.getElementById('confirmations').innerHTML=`<b>Confidence: ${fmt(a.strength||0)}/100</b><p class="muted">${safe(a.confidence_label||'Rule-based score; not win probability')}</p><div>${Object.entries(cf).map(([k,v])=>`<span class="pill">${safe(k.replaceAll('_',' '))}: ${v?'✅ PASS':'⏸ WAIT'}</span>`).join(' ')||'Confirmation data unavailable'}</div><p class="muted">Missing: ${safe((a.missing_confirmations||[]).join(', ')||'None')}</p>`;
+loadPerformance();let mc=d.market_context||{};let trend=mc.trend_5m||'UNCERTAIN';let trend15=mc.trend_15m||'UNCERTAIN';box.className='agent'+(buy?' go':'');box.innerHTML=`<small>BUY-ONLY SIGNAL · ${sym} · ${safe(d.expiry||'')}</small><div class="signal ${buy?'green':'yellow'}">${buy?'🟢':'⏸'} ${safe(a.action||'WAIT – NO TRADE')}</div>${buy?`<p><b>Option:</b> ${fmt(a.strike)} ${safe(a.option||'')} &nbsp; <b>Entry premium:</b> ₹${fmt(a.entry??a.ltp)}</p><div class="spotbox"><div class="tile"><span>STOP LOSS</span><b>₹${fmt(a.stop_loss)}</b></div><div class="tile"><span>TARGET 1</span><b>₹${fmt(a.target1)}</b></div><div class="tile"><span>TARGET 2</span><b>₹${fmt(a.target2)}</b></div><div class="tile"><span>RISK PLAN</span><b style="font-size:14px">ATR + Delta + VIX</b></div></div><p class="muted">${safe(a.risk_model||'Indicative premium-based levels. Verify live fill and spread.')}</p>`:''}<div class="detail"><b>Market Trend</b><p>5 मिनट: <b>${safe(trend)}</b> &nbsp; | &nbsp; 15 मिनट: <b>${safe(trend15)}</b></p><b>Signal का सार</b><p>${safe(a.reason||'तीनों analysis checks में एक दिशा की पर्याप्त पुष्टि नहीं मिली।')}</p><b>जोखिम सूचना</b><p>${safe(a.risk||'Confirmation आने तक trade न लें।')}</p></div>`;
 document.getElementById('status').textContent=`${sym} · ${d.expiry} · Agent ने ${a.scanned_strikes||'—'} strikes scan किए; screen पर ${d.visible_strikes} strikes · Updated ${d.updated?new Date(d.updated).toLocaleTimeString():'—'} · ${d.note||''}`;
 }catch(e){document.getElementById('status').textContent=e.message}}
+async function loadPerformance(){try{let p=await(await fetch('/api/performance')).json();document.getElementById('performance').innerHTML=`<b>Total recorded:</b> ${p.total} · <b>Open:</b> ${p.open}<br><b>Target 1:</b> ${p.target1} · <b>Target 2:</b> ${p.target2} · <b>Stop Loss:</b> ${p.stop_loss}<br><b>Observed hit rate:</b> ${p.observed_win_rate_pct===null?'Not enough closed records':p.observed_win_rate_pct+'%'}<p class="muted">${safe(p.method_note||'')}</p><b>Agent-wise observed results</b><p>${Object.entries(p.agent_stats||{}).map(([k,v])=>`${safe(k)}: ${v.signals} closed · ${v.observed_hit_rate_pct===null?'N/A':v.observed_hit_rate_pct+'%'}`).join(' | ')}</p><div class="tablewrap"><table><thead><tr><th>Date</th><th>Signal</th><th>Strike</th><th>Status</th><th>Confidence</th></tr></thead><tbody>${(p.recent||[]).map(x=>`<tr><td>${safe(x.created_at)}</td><td>${safe(x.symbol+' '+x.action)}</td><td>${fmt(x.strike)}</td><td>${safe(x.status)}</td><td>${fmt(x.confidence)}</td></tr>`).join('')}</tbody></table></div>`}catch(e){document.getElementById('performance').textContent='Performance data unavailable'}}
 async function installApp(){if(deferredPrompt){deferredPrompt.prompt();deferredPrompt=null}else alert('Chrome menu (⋮) → Add to Home screen / Install app')}
-loadStatus();setInterval(()=>{if(document.getElementById('login').textContent.startsWith('Zerodha connected'))loadChain()},15000);
+let chainBusy=false;
+const REFRESH_INTERVAL_MS=10000;
+async function safeRefresh(){if(chainBusy)return;chainBusy=true;try{if(document.getElementById('login').textContent.startsWith('Zerodha connected'))await loadChain()}finally{chainBusy=false}}
+loadStatus();setInterval(safeRefresh,REFRESH_INTERVAL_MS);
 </script></body></html>"""
 
 @app.get("/manifest.json")
