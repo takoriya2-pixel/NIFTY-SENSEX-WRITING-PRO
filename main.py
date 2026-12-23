@@ -286,78 +286,153 @@ def chain(symbol: str = "NIFTY"):
     multi_bull=trend=="BULLISH" and trend15=="BULLISH"
     multi_bear=trend=="BEARISH" and trend15=="BEARISH"
     fresh_ce=[]; fresh_pe=[]; quick_watch=[]; ranked=[]
+    # Independent option-side signals. Writing/unwinding is inferred from changes
+    # between quote polls; the first poll is only a baseline.
     for x in observations:
         if x["ltp"]<=0 or x["pct"] is None: continue
         side=x["side"]
         aligned=(multi_bull and side=="CE") or (multi_bear and side=="PE")
         opposite=(multi_bear and side=="CE") or (multi_bull and side=="PE")
         unwinding=x["doi"] is not None and x["doi"]<0 and x["pct"]>0
-        writing=x["doi"] is not None and x["doi"]>0 and x["pct"]<0
+        writing=x["doi"] is not None and x["doi"]>0 and x["pct"]<=0.15
         vol_ratio=(x["volume"]/maxvol) if maxvol else 0
+        oi_base=max(x["oi"]-(x["doi"] or 0),1)
+        doi_pct=abs(x["doi"] or 0)/oi_base*100
+        x["doi_pct"]=round(doi_pct,3)
+        x["writing_score"]=min(100,int(doi_pct*18 + min(vol_ratio,1)*15 + (10 if x["pct"]<0 else 0))) if writing else 0
+        x["unwind_score"]=min(100,int(doi_pct*20 + min(max(x["pct"],0),5)*8 + min(vol_ratio,1)*15)) if unwinding else 0
         if writing: (fresh_ce if side=="CE" else fresh_pe).append(x)
-        # Fast premium move watch: short-covering + strong premium/volume expansion.
-        quick=x["pct"]>=0.7 and vol_ratio>=0.45 and (unwinding or (x["pct"]>=1.5 and x["doi"] is not None and x["doi"]<=0))
+        quick=x["pct"]>=0.7 and vol_ratio>=0.25 and (unwinding or (x["pct"]>=1.5 and x["doi"] is not None and x["doi"]<=0))
         if quick: quick_watch.append({**x,"aligned":aligned,"quick_score":int(min(100,35+min(30,x["pct"]*8)+(20 if unwinding else 0)+(15 if aligned else 0)+(10 if vol_ratio>=.65 else 0)))})
         score=0
         if x["pct"]>0: score+=min(20,x["pct"]*4)
-        if vol_ratio>=.65: score+=12
-        if unwinding: score+=20
+        if vol_ratio>=.25: score+=10
+        if unwinding: score+=25
         if aligned: score+=25
         if (ta.get("breakout")=="UP" and side=="CE" and trend=="BULLISH") or (ta.get("breakout")=="DOWN" and side=="PE" and trend=="BEARISH"): score+=10
-        if ta.get("ready") and ta.get("volume_ratio",0)>=1.3 and ((ta.get("candle_direction")=="UP" and side=="CE") or (ta.get("candle_direction")=="DOWN" and side=="PE")): score+=7
+        if ta.get("ready") and ta.get("volume_ratio",0)>=1.15 and ((ta.get("candle_direction")=="UP" and side=="CE") or (ta.get("candle_direction")=="DOWN" and side=="PE")): score+=7
         if x["buy_qty"]>x["sell_qty"]: score+=4
         elif x["sell_qty"]>x["buy_qty"]: score-=5
-        if writing: score-=20
+        if writing: score-=18
         if opposite: score-=25
-        if x["pct"]<0.25: score-=12
+        if x["pct"]<0.15: score-=10
         greeks=_greeks_iv(x["ltp"],spot,x["strike"],expiry,side); delta=greeks.get("delta")
-        if delta is not None and ((side=="CE" and .35<=delta<=.75) or (side=="PE" and -.75<=delta<=-.35)): score+=4
-        if greeks.get("iv") is not None and greeks["iv"]>80: score-=8
+        if delta is not None and ((side=="CE" and .30<=delta<=.80) or (side=="PE" and -.80<=delta<=-.30)): score+=4
+        if greeks.get("iv") is not None and greeks["iv"]>100: score-=8
         if vix is not None and vix>25: score-=5
         x["strength"]=max(0,min(100,int(round(score))))
         x["unwinding"]=unwinding; x["writing"]=writing; x["trend_aligned"]=aligned; x["greeks"]=greeks
         ranked.append(x)
-    # Rank fresh writers by OI build, then traded volume.
-    fresh_ce=sorted(fresh_ce,key=lambda x:(x["doi"] or 0,x["volume"]),reverse=True)[:3]
-    fresh_pe=sorted(fresh_pe,key=lambda x:(x["doi"] or 0,x["volume"]),reverse=True)[:3]
+    fresh_ce=sorted(fresh_ce,key=lambda x:(x["writing_score"],x["doi"] or 0,x["volume"]),reverse=True)[:3]
+    fresh_pe=sorted(fresh_pe,key=lambda x:(x["writing_score"],x["doi"] or 0,x["volume"]),reverse=True)[:3]
     quick_watch=sorted(quick_watch,key=lambda x:x["quick_score"],reverse=True)[:5]
+    best_ce=max((x for x in ranked if x["side"]=="CE"),key=lambda x:x["strength"],default=None)
+    best_pe=max((x for x in ranked if x["side"]=="PE"),key=lambda x:x["strength"],default=None)
     best=max(ranked,key=lambda x:x["strength"],default=None)
-    # Conservative gating: both 5m and 15m trends must agree; avoid counter-trend trades.
-    if best and best["strength"]>=78 and best.get("trend_aligned") and best.get("unwinding") and ((best["side"]=="CE" and multi_bull) or (best["side"]=="PE" and multi_bear)):
-        direction_ok=(ta.get("breakout")==("UP" if best["side"]=="CE" else "DOWN") or (best["side"]=="CE" and ta.get("demand_near") and ta.get("candle_direction")=="UP") or (best["side"]=="PE" and ta.get("supply_near") and ta.get("candle_direction")=="DOWN"))
-        if direction_ok:
-            agent={"action":"BUY CE" if best["side"]=="CE" else "BUY PE","strike":best["strike"],"option":best["side"],"ltp":best["ltp"],"strength":best["strength"],
-                   "premium_change":best["dp"],"premium_change_pct":best["pct"],"volume":best["volume"],"doi":best["doi"],
-                   "reason":f"5m + 15m trend {trend}/{trend15} aligned; OI unwinding with rising premium; demand/supply and price-action confirmation present.",
-                   "risk":"Entry tabhi consider karein jab live price breakout/pullback confirmation de. Premium spike, wide spread ya SL hit par trade avoid/exit karein."}
-        else:
-            agent={"action":"WAIT – NO TRADE","reason":"Trend aligned hai, lekin fresh price-action confirmation (breakout ya demand/supply reaction) nahi mila.","risk":"Chase na karein; next candle confirmation ka wait karein."}
+
+    # Agent 1: independent index direction / price-action reader.
+    if multi_bull and (ta.get("breakout")=="UP" or ta.get("candle_direction")=="UP"):
+        agent1_side="CE"; agent1_reason="5m/15m bullish trend and price action agree."
+    elif multi_bear and (ta.get("breakout")=="DOWN" or ta.get("candle_direction")=="DOWN"):
+        agent1_side="PE"; agent1_reason="5m/15m bearish trend and price action agree."
     else:
-        why=[]
-        if not (multi_bull or multi_bear): why.append("5m aur 15m trend ek direction me nahi hain")
-        if not best or best["strength"]<78: why.append("option momentum/OI confluence kamzor hai")
-        if best and not best.get("unwinding"): why.append("premium rise ke saath OI unwinding confirm nahi hui")
-        agent={"action":"WAIT – NO TRADE","reason":"; ".join(why) or "Demand/supply ya trend confirmation abhi clear nahi hai.",
-               "risk":"No-trade bhi valid signal hai. Pehle 5m/15m trend, index demand/supply reaction aur option OI unwinding + premium-volume rise align hone dein."}
+        agent1_side=None; agent1_reason="5m/15m trend or price-action confirmation is mixed."
+
+    # Agent 2: independent option premium + volume + market-depth confirmation.
+    def momentum_candidate(x):
+        if not x: return False
+        return bool(x.get("pct") is not None and x["pct"]>=0.35 and x.get("volume",0)>0 and
+                    (x.get("unwinding") or (x.get("doi") is not None and x["doi"]<=0)) and
+                    x.get("buy_qty",0)>=x.get("sell_qty",0)*0.75)
+    ce_mom=best_ce if momentum_candidate(best_ce) else None
+    pe_mom=best_pe if momentum_candidate(best_pe) else None
+    if ce_mom and (not pe_mom or ce_mom["strength"]>=pe_mom["strength"]+5):
+        agent2_side="CE"; agent2_reason=f"CE premium +{ce_mom['pct']}% with volume/depth support and OI not building."
+    elif pe_mom and (not ce_mom or pe_mom["strength"]>=ce_mom["strength"]+5):
+        agent2_side="PE"; agent2_reason=f"PE premium +{pe_mom['pct']}% with volume/depth support and OI not building."
+    else:
+        agent2_side=None; agent2_reason="CE/PE premium momentum is not clearly separated with volume and OI confirmation."
+
+    # Agent 3: both-side writing/unwinding specialist.
+    ce_unwinds=sorted([x for x in ranked if x["side"]=="CE" and x.get("unwinding")],key=lambda x:x["unwind_score"],reverse=True)
+    pe_unwinds=sorted([x for x in ranked if x["side"]=="PE" and x.get("unwinding")],key=lambda x:x["unwind_score"],reverse=True)
+    ce_write_pressure=sum(x.get("writing_score",0) for x in ranked if x["side"]=="CE")
+    pe_write_pressure=sum(x.get("writing_score",0) for x in ranked if x["side"]=="PE")
+    ce_unwind_pressure=sum(x.get("unwind_score",0) for x in ce_unwinds)
+    pe_unwind_pressure=sum(x.get("unwind_score",0) for x in pe_unwinds)
+    expiry_date=date.fromisoformat(expiry)
+    expiry_weekday=expiry_date.strftime("%A")
+    expiry_focus=(expiry_date==date.today())
+    expected_expiry_day="Tuesday" if symbol=="NIFTY" else "Thursday"
+    expiry_schedule_note=("Expected weekday matches" if expiry_weekday==expected_expiry_day else f"Actual Zerodha expiry is {expiry_weekday}; using exchange instrument calendar")
+    expiry_edge=1.05 if expiry_focus else 1.10
+    if ce_unwinds and ce_unwind_pressure>pe_unwind_pressure*expiry_edge:
+        agent3_side="CE"; agent3_reason=f"Call-side short covering/unwinding is stronger; top CE unwinding strike {ce_unwinds[0]['strike']}."
+    elif pe_unwinds and pe_unwind_pressure>ce_unwind_pressure*expiry_edge:
+        agent3_side="PE"; agent3_reason=f"Put-side short covering/unwinding is stronger; top PE unwinding strike {pe_unwinds[0]['strike']}."
+    else:
+        agent3_side=None; agent3_reason="CE vs PE writing/unwinding pressure has no clear confirmed winner yet."
+
+    # Expiry-day mode increases visibility/weight of writing data, but does not bypass confirmation.
+    consensus=[agent1_side,agent2_side,agent3_side]
+    agreed=consensus[0] if consensus[0] and consensus.count(consensus[0])==3 else None
+    selected_option=best_ce if agreed=="CE" else best_pe if agreed=="PE" else None
+    if agreed and selected_option and selected_option.get("strength",0)>=55:
+        agent={"action":"BUY CE" if agreed=="CE" else "BUY PE","strike":selected_option["strike"],"option":agreed,"ltp":selected_option["ltp"],"strength":selected_option["strength"],
+               "premium_change":selected_option["dp"],"premium_change_pct":selected_option["pct"],"volume":selected_option["volume"],"doi":selected_option["doi"],
+               "reason":"तीनों Agents एक ही दिशा पर सहमत हैं। " + agent3_reason,
+               "risk":"BUY-only analysis. Entry se pehle live spread, next candle aur stop-loss risk check karein; koi guaranteed move nahi."}
+    else:
+        agent={"action":"WAIT – NO TRADE","reason":"तीनों Agents की एक ही दिशा में सहमति और पर्याप्त option confirmation अभी नहीं मिला।",
+               "risk":"किसी एक Agent के signal पर trade न लें। Premium, volume, OI unwinding aur index price-action ka dobara confirmation wait karein."}
     all_chain_rows=sorted(grouped.values(),key=lambda x:x["strike"])
-    # Agent reads the complete current-expiry chain + hidden technical/volatility context.
-    chosen = best if best and agent.get("action") in ("BUY CE", "BUY PE") else None
+    # Color state for visible strike premiums: writing pressure / unwinding / neutral.
+    for row in all_chain_rows:
+        for side in ("CE","PE"):
+            opt=row.get(side)
+            if not opt: continue
+            key=f"{opt['symbol'].split(':')[0]}:{opt['symbol']}" if ':' not in opt['symbol'] else opt['symbol']
+            # Find the corresponding analysis record by strike and side.
+            match=next((x for x in ranked if x["strike"]==row["strike"] and x["side"]==side),None)
+            opt["signal_color"]="green" if match and match.get("unwinding") else "red" if match and match.get("writing") else "neutral"
+            opt["writing_strength"]=match.get("writing_score",0) if match else 0
+            opt["unwinding_strength"]=match.get("unwind_score",0) if match else 0
+    agent["agents"]={
+        "agent1":{"name":"Market Direction Agent","side":agent1_side or "WAIT","reason":agent1_reason},
+        "agent2":{"name":"Premium Momentum Agent","side":agent2_side or "WAIT","reason":agent2_reason},
+        "agent3":{"name":"CE/PE Writing Specialist","side":agent3_side or "WAIT","reason":agent3_reason,
+                  "top_call_writing":[{"strike":x["strike"],"oi_change":x["doi"],"premium_change_pct":x["pct"],"strength":x["writing_score"]} for x in fresh_ce],
+                  "top_put_writing":[{"strike":x["strike"],"oi_change":x["doi"],"premium_change_pct":x["pct"],"strength":x["writing_score"]} for x in fresh_pe],
+                  "top_call_unwinding":[{"strike":x["strike"],"oi_change":x["doi"],"premium_change_pct":x["pct"],"strength":x["unwind_score"]} for x in ce_unwinds[:3]],
+                  "top_put_unwinding":[{"strike":x["strike"],"oi_change":x["doi"],"premium_change_pct":x["pct"],"strength":x["unwind_score"]} for x in pe_unwinds[:3]],
+                  "call_writing_pressure":ce_write_pressure,"put_writing_pressure":pe_write_pressure,
+                  "call_unwinding_pressure":ce_unwind_pressure,"put_unwinding_pressure":pe_unwind_pressure},
+        "consensus":"BUY CE" if agreed=="CE" else "BUY PE" if agreed=="PE" else "WAIT – NO TRADE",
+        "expiry_focus":expiry_focus,"expiry_weekday":expiry_weekday,"expiry_schedule_note":expiry_schedule_note}
     agent["details"] = [
-        f"5m trend: {trend}; 15m trend: {trend15}; multi-timeframe agreement: {'YES' if (multi_bull or multi_bear) else 'NO'}.",
-        f"Demand zone estimate: {ta.get('demand', 'N/A')}; Supply zone estimate: {ta.get('supply', 'N/A')}; 5m breakout: {ta.get('breakout', 'N/A')}.",
-        f"5m RSI: {round(ta.get('rsi'), 2) if ta.get('rsi') is not None else 'N/A'}; MACD vs signal: {'bullish' if (ta.get('macd') is not None and ta.get('macd_signal') is not None and ta.get('macd')>ta.get('macd_signal')) else 'bearish/neutral'}; VWAP position: {'above' if ta.get('last') and ta.get('vwap') and ta.get('last')>ta.get('vwap') else 'below/unknown'}.",
-        f"Candle pattern: 5m {ta.get('candle_pattern', 'N/A')}; 15m {ta15.get('candle_pattern', 'N/A')}. EMA stack: {'bullish' if ta.get('ema_bull') else 'bearish' if ta.get('ema_bear') else 'mixed'}; 5m volume ratio: {round(ta.get('volume_ratio', 0), 2)}x; India VIX: {round(vix, 2) if vix is not None else 'unavailable'}.",
-        f"Full current-expiry option chain scanned: {len(grouped)} strikes; ATM +/- 5 strikes displayed. Fresh writing and unwinding are inferred from changes between server polls.",
-        (f"Selected {chosen['side']} {chosen['strike']}: premium change {chosen['pct']}%, OI change {chosen['doi']}, volume {chosen['volume']}, buyers qty {chosen['buy_qty']}, sellers qty {chosen['sell_qty']}, estimated delta {chosen.get('greeks',{}).get('delta')}, estimated IV {chosen.get('greeks',{}).get('iv')}." if chosen else "No option passed the strict BUY filters; waiting is safer than forcing a signal.")
+        f"Agent 1 – Market Direction: {agent1_side or 'WAIT'}; {agent1_reason}",
+        f"Agent 2 – Premium Momentum: {agent2_side or 'WAIT'}; {agent2_reason}",
+        f"Agent 3 – CE/PE Writing: {agent3_side or 'WAIT'}; {agent3_reason}",
+        f"Expiry analysis: {expiry_weekday}; expiry-day special focus {'ON' if expiry_focus else 'OFF'}. {expiry_schedule_note}. App uses the actual nearest expiry date from Zerodha instruments.",
+        f"Top fresh Call Writing strikes: {[(x['strike'],x['writing_score']) for x in fresh_ce] or 'not confirmed yet'}; Top fresh Put Writing strikes: {[(x['strike'],x['writing_score']) for x in fresh_pe] or 'not confirmed yet'}.",
+        f"Top Call Unwinding: {[(x['strike'],x['unwind_score']) for x in ce_unwinds[:3]] or 'not confirmed yet'}; Top Put Unwinding: {[(x['strike'],x['unwind_score']) for x in pe_unwinds[:3]] or 'not confirmed yet'}.",
+        f"Writing pressure: CE {ce_write_pressure}; PE {pe_write_pressure}. Unwinding pressure: CE {ce_unwind_pressure}; PE {pe_unwind_pressure}.",
+        f"5m trend: {trend}; 15m trend: {trend15}; demand {ta.get('demand','N/A')}; supply {ta.get('supply','N/A')}; breakout {ta.get('breakout','N/A')}.",
+        f"RSI {round(ta.get('rsi'),2) if ta.get('rsi') is not None else 'N/A'}; MACD vs signal {'bullish' if ta.get('macd') is not None and ta.get('macd_signal') is not None and ta.get('macd')>ta.get('macd_signal') else 'bearish/neutral'}; VWAP {'above' if ta.get('last') and ta.get('vwap') and ta.get('last')>ta.get('vwap') else 'below/unknown'}; candle 5m {ta.get('candle_pattern','N/A')}; 15m {ta15.get('candle_pattern','N/A')}; India VIX {round(vix,2) if vix is not None else 'unavailable'}.",
+        f"Full current-expiry option chain scanned: {len(grouped)} strikes. OI changes are measured between server polls; first poll is baseline.",
+        (f"Selected {selected_option['side']} {selected_option['strike']}: premium {selected_option['ltp']}, change {selected_option['pct']}%, OI change {selected_option['doi']}, volume {selected_option['volume']}." if selected_option and agreed else "No BUY recommendation: all three agents did not agree or option strength was insufficient.")
     ]
-    agent["scanned_strikes"] = len(grouped)
-    agent["displayed_strikes"] = len(visible_strikes)
+    agent["scanned_strikes"]=len(grouped); agent["displayed_strikes"]=len(visible_strikes)
     chain_rows=[row for row in all_chain_rows if row["strike"] in visible_strikes]
     _state["last_updated"]=datetime.now().isoformat(timespec="seconds")
     return {"symbol":symbol,"expiry":expiry,"spot":spot,"atm":atm,"step":step,"visible_strikes":len(chain_rows),"rows":chain_rows,"agent":agent,
-            "top_ce_writing":sorted(top_ce,reverse=True)[:3],"top_pe_writing":sorted(top_pe,reverse=True)[:3],"fresh_ce_writing":fresh_ce,"fresh_pe_writing":fresh_pe,"quick_move_watch":quick_watch,"market_context":{"trend_5m":trend,"trend_15m":trend15,"demand":ta.get("demand"),"supply":ta.get("supply"),"demand_near":ta.get("demand_near"),"supply_near":ta.get("supply_near"),"breakout":ta.get("breakout"),"rsi_5m":ta.get("rsi"),"macd_5m":ta.get("macd"),"macd_signal_5m":ta.get("macd_signal"),"ema9_5m":ta.get("ema9"),"ema20_5m":ta.get("ema20"),"ema50_5m":ta.get("ema50"),"vwap_5m":ta.get("vwap"),"atr_5m":ta.get("atr"),"bb_upper_5m":ta.get("bb_upper"),"bb_lower_5m":ta.get("bb_lower"),"volume_ratio_5m":ta.get("volume_ratio"),"india_vix":vix},"candles":{"5m":market_ctx.get("candles5",[]),"15m":market_ctx.get("candles15",[])},"updated":_state["last_updated"],
+            "top_ce_writing":sorted(top_ce,reverse=True)[:3],"top_pe_writing":sorted(top_pe,reverse=True)[:3],"fresh_ce_writing":fresh_ce,"fresh_pe_writing":fresh_pe,"quick_move_watch":quick_watch,
+            "writing_summary":{"call_pressure":ce_write_pressure,"put_pressure":pe_write_pressure,"call_unwinding":ce_unwind_pressure,"put_unwinding":pe_unwind_pressure,"expiry_focus":expiry_focus,"expiry_weekday":expiry_weekday,"expiry_schedule_note":expiry_schedule_note},
+            "market_context":{"trend_5m":trend,"trend_15m":trend15,"demand":ta.get("demand"),"supply":ta.get("supply"),"demand_near":ta.get("demand_near"),"supply_near":ta.get("supply_near"),"breakout":ta.get("breakout"),"rsi_5m":ta.get("rsi"),"macd_5m":ta.get("macd"),"macd_signal_5m":ta.get("macd_signal"),"ema9_5m":ta.get("ema9"),"ema20_5m":ta.get("ema20"),"ema50_5m":ta.get("ema50"),"vwap_5m":ta.get("vwap"),"atr_5m":ta.get("atr"),"bb_upper_5m":ta.get("bb_upper"),"bb_lower_5m":ta.get("bb_lower"),"volume_ratio_5m":ta.get("volume_ratio"),"india_vix":vix},
+            "candles":{"5m":market_ctx.get("candles5",[]),"15m":market_ctx.get("candles15",[])},"updated":_state["last_updated"],
             "analysis_status":{"candles_loaded":market_ctx.get("candles",0),"indicators_ready":bool(ta.get("ready")),"india_vix_available":bool(vix),"greeks_iv_calculated":sum(1 for row in grouped.values() for side in ("CE","PE") if row.get(side) and row[side].get("iv") is not None)},
-            "note":"Agent scans the full current-expiry option chain and hidden 5m/15m candles, indicators, Greeks/IV estimates and VIX; screen shows only spot and ATM +/- 5 strikes. First poll is baseline. Writing/unwinding is inferred, not confirmed. Strength is not probability or guaranteed accuracy."}
+            "note":"Three independent rule-based agents analyze hidden index/option data. Final BUY requires unanimous CE/PE agreement. Writing/unwinding is inferred from changes between quote polls, not confirmed exchange classification; premium rise also requires price/volume confirmation. Strength is not probability or guaranteed accuracy. No orders are placed."}
+
 
 
 @app.post("/api/logout")
@@ -370,23 +445,23 @@ def logout():
 
 HTML = r"""<!doctype html><html lang="hi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101a30"><link rel="manifest" href="/manifest.json"><title>NIFTY SENSEX WRITING PRO</title>
 <style>
-:root{--bg:#09101f;--panel:#15223b;--line:#30466d;--text:#f5f7ff;--muted:#a9b8d5;--green:#38e0a2;--red:#ff657d;--gold:#ffd166;--blue:#53cfff}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at top left,#1b3157,#09101f 55%);color:var(--text);font:15px system-ui,Arial}header{padding:17px;background:linear-gradient(110deg,#17365d,#34205c,#104352);position:sticky;top:0;z-index:2}h1{font-size:20px;margin:0 0 3px}main{max-width:850px;margin:auto;padding:13px}.bar{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}button,select{border:1px solid #536b99;border-radius:10px;padding:11px;background:#25395f;color:white;font-size:14px}.primary{background:linear-gradient(110deg,#087fc4,#7048d7);border:0;font-weight:800}.pill{padding:8px 10px;border-radius:20px;background:#243858;color:#dce8ff}.agent{border:1px solid #8a7138;border-radius:17px;padding:16px;background:linear-gradient(140deg,#3c321b,#25243c);margin:14px 0;box-shadow:0 10px 28px #0005}.agent.go{background:linear-gradient(140deg,#104b43,#17365a);border-color:#38e0a2}.signal{font-size:27px;font-weight:900;margin:9px 0}.green{color:var(--green)}.yellow{color:var(--gold)}.muted{color:var(--muted);line-height:1.55}.spotbox{display:grid;grid-template-columns:1fr 1fr;gap:9px}.tile{background:#172641;border:1px solid var(--line);border-radius:13px;padding:13px}.tile span{display:block;color:var(--muted);font-size:12px}.tile b{font-size:23px}.section{font-size:16px;font-weight:850;margin:19px 0 9px}.tablewrap{overflow-x:auto;border:1px solid var(--line);border-radius:12px}table{width:100%;border-collapse:collapse;background:#111d33}th,td{text-align:center;padding:11px 7px;border-bottom:1px solid #293d60;white-space:nowrap}th{background:#24385d}.ce{color:#ff9bad}.pe{color:#66edbd}.atm{background:#293e65;font-weight:900}.detail{background:#15233c;border:1px solid #30466d;border-radius:12px;padding:12px;margin-top:10px;line-height:1.55}.detail ul{padding-left:20px;margin:7px 0}.status{font-size:12px;color:var(--muted);margin:12px 0}.notice{background:#342c1c;border:1px solid #8a7138;color:#ffe6a3;border-radius:12px;padding:11px;font-size:12px;line-height:1.5;margin-top:15px}@media(min-width:600px){.spotbox{grid-template-columns:1fr 1fr}}
+:root{--bg:#09101f;--panel:#15223b;--line:#30466d;--text:#f5f7ff;--muted:#a9b8d5;--green:#38e0a2;--red:#ff657d;--gold:#ffd166;--blue:#53cfff}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at top left,#1b3157,#09101f 55%);color:var(--text);font:15px system-ui,Arial}header{padding:17px;background:linear-gradient(110deg,#17365d,#34205c,#104352);position:sticky;top:0;z-index:2}h1{font-size:20px;margin:0 0 3px}main{max-width:850px;margin:auto;padding:13px}.bar{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}button,select{border:1px solid #536b99;border-radius:10px;padding:11px;background:#25395f;color:white;font-size:14px}.primary{background:linear-gradient(110deg,#087fc4,#7048d7);border:0;font-weight:800}.pill{padding:8px 10px;border-radius:20px;background:#243858;color:#dce8ff}.agent{border:1px solid #8a7138;border-radius:17px;padding:16px;background:linear-gradient(140deg,#3c321b,#25243c);margin:14px 0;box-shadow:0 10px 28px #0005}.agent.go{background:linear-gradient(140deg,#104b43,#17365a);border-color:#38e0a2}.signal{font-size:27px;font-weight:900;margin:9px 0}.green{color:var(--green)}.yellow{color:var(--gold)}.muted{color:var(--muted);line-height:1.55}.spotbox{display:grid;grid-template-columns:1fr 1fr;gap:9px}.tile{background:#172641;border:1px solid var(--line);border-radius:13px;padding:13px}.tile span{display:block;color:var(--muted);font-size:12px}.tile b{font-size:23px}.section{font-size:16px;font-weight:850;margin:19px 0 9px}.tablewrap{overflow-x:auto;border:1px solid var(--line);border-radius:12px}table{width:100%;border-collapse:collapse;background:#111d33}th,td{text-align:center;padding:11px 7px;border-bottom:1px solid #293d60;white-space:nowrap}th{background:#24385d}.premium-red{background:#542632;color:#ffdce2;font-weight:900;border-radius:7px}.premium-green{background:#14523f;color:#c9ffeb;font-weight:900;border-radius:7px}.premium-neutral{color:#e7edff}.agentmini{background:#15233c;border:1px solid #30466d;border-radius:12px;padding:11px;margin:8px 0}.agentmini b{color:#ffd166}.legend{font-size:12px;color:var(--muted);margin:8px 0}.ce{color:#ff9bad}.pe{color:#66edbd}.atm{background:#293e65;font-weight:900}.detail{background:#15233c;border:1px solid #30466d;border-radius:12px;padding:12px;margin-top:10px;line-height:1.55}.detail ul{padding-left:20px;margin:7px 0}.status{font-size:12px;color:var(--muted);margin:12px 0}.notice{background:#342c1c;border:1px solid #8a7138;color:#ffe6a3;border-radius:12px;padding:11px;font-size:12px;line-height:1.5;margin-top:15px}@media(min-width:600px){.spotbox{grid-template-columns:1fr 1fr}}
 </style></head><body><header><h1>⚡ NIFTY SENSEX WRITING PRO</h1><small>BUY-ONLY Market Agent · Hidden full-data analysis</small></header><main>
 <div class="bar"><button class="primary" onclick="connect()">🔐 Connect Zerodha</button><span id="login" class="pill">Login status…</span></div>
 <div class="bar"><select id="symbol" onchange="loadChain()"><option>NIFTY</option><option>SENSEX</option></select><button class="primary" onclick="loadChain()">↻ Refresh</button><button onclick="installApp()">＋ Install App</button></div>
 <div class="spotbox"><div class="tile"><span>LIVE INDEX PRICE</span><b id="spot">—</b></div><div class="tile"><span>ATM STRIKE PRICE</span><b id="atm">—</b></div></div>
 <div class="section">📍 केवल ATM के 5 ऊपर और 5 नीचे Strike</div><div class="muted">CE और PE का मौजूदा premium दिखेगा। बाकी पूरा डेटा Agent अंदर analyse करेगा।</div>
-<div class="tablewrap"><table><thead><tr><th>STRIKE PRICE</th><th>POSITION</th></tr></thead><tbody id="strikes"><tr><td colspan="2">Zerodha data का इंतजार…</td></tr></tbody></table></div>
-<div class="section">🤖 Agent की पूरी सलाह और Analysis</div><div id="agent" class="agent"><small>BUY-ONLY MARKET AGENT</small><div class="signal yellow">WAIT – NO TRADE</div><p>Live data का इंतजार है।</p></div>
+<div class="tablewrap"><table><thead><tr><th>STRIKE</th><th>CE PREMIUM</th><th>PE PREMIUM</th></tr></thead><tbody id="strikes"><tr><td colspan="2">Zerodha data का इंतजार…</td></tr></tbody></table></div>
+<div class="legend">रंग: 🔴 Writing बन रही है · 🟢 Writing कटने/Unwinding के संकेत · ⚪ स्पष्ट संकेत नहीं</div><div class="section">🤖 तीनों Agents की सहमति और सलाह</div><div id="agent" class="agent"><small>BUY-ONLY MARKET AGENT</small><div class="signal yellow">WAIT – NO TRADE</div><p>Live data का इंतजार है।</p></div>
 <div id="status" class="status">Zerodha से connect करें।</div>
-<div class="notice">महत्वपूर्ण: Agent सभी उपलब्ध current-expiry strikes और hidden market data scan करता है। Screen पर केवल spot, ATM और ATM ±5 strikes दिखते हैं। OI writing/unwinding अनुमान है, पक्का exchange classification नहीं। Greeks/IV model estimates हैं। Strength score profit की probability या accuracy नहीं है। यह dashboard order place नहीं करता।</div>
+<div class="notice">महत्वपूर्ण: Agent सभी उपलब्ध current-expiry strikes और hidden market data scan करता है। Screen पर spot, ATM ±5 strikes और CE/PE premiums दिखते हैं। तीन Agents की unanimous सहमति के बिना BUY नहीं दिखेगा। OI writing/unwinding अनुमान है, पक्का exchange classification नहीं। Greeks/IV model estimates हैं। Strength score profit की probability या accuracy नहीं है। यह dashboard order place नहीं करता।</div>
 </main><script>
 let deferredPrompt=null;window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();deferredPrompt=e});function connect(){location.href='/login'}
 async function loadStatus(){try{let s=await(await fetch('/api/status')).json();document.getElementById('login').textContent=s.logged_in?'Zerodha connected: '+(s.user||'OK'):'Not connected';if(s.logged_in)loadChain()}catch(e){document.getElementById('login').textContent='Server not ready'}}
 function fmt(v){return v===null||v===undefined?'—':Number(v).toLocaleString('en-IN',{maximumFractionDigits:2})}
 function safe(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-async function loadChain(){let sym=document.getElementById('symbol').value;document.getElementById('status').textContent='Agent full option-chain + trend + indicators scan कर रहा है…';try{let res=await fetch('/api/chain?symbol='+sym),d=await res.json();if(!res.ok)throw Error(d.detail||'Live data load नहीं हुआ');document.getElementById('spot').textContent=fmt(d.spot);document.getElementById('atm').textContent=fmt(d.atm);let rows=d.rows||[];document.getElementById('strikes').innerHTML=rows.map(r=>`<tr class="${Number(r.strike)===Number(d.atm)?'atm':''}"><td><b>${fmt(r.strike)}</b></td><td>${Number(r.strike)===Number(d.atm)?'CURRENT ATM':'—'}</td></tr>`).join('')||'<tr><td colspan="2">Strike data unavailable</td></tr>';
-let a=d.agent||{},box=document.getElementById('agent');let buy=a.action==='BUY CE'||a.action==='BUY PE';box.className='agent'+(buy?' go':'');let details=(a.details||[]).map(x=>`<li>${safe(x)}</li>`).join('');box.innerHTML=`<small>🤖 BUY-ONLY AGENT · ${sym} · ${safe(d.expiry||'')}</small><div class="signal ${buy?'green':'yellow'}">${buy?'🟢':'⏸'} ${safe(a.action||'WAIT – NO TRADE')}</div>${buy?`<p><b>Selected Strike:</b> ${fmt(a.strike)} ${safe(a.option||'')} &nbsp; <b>Premium:</b> ₹${fmt(a.ltp)}</p><p><b>Strength:</b> ${fmt(a.strength)}/100 (probability नहीं)</p><p><b>Premium movement:</b> ${fmt(a.premium_change_pct)}% &nbsp; <b>OI change:</b> ${fmt(a.doi)} &nbsp; <b>Volume:</b> ${fmt(a.volume)}</p>`:''}<div class="detail"><b>Agent का निर्णय क्यों?</b><p>${safe(a.reason||'अभी पर्याप्त confirmation नहीं मिला।')}</p><b>पूरे डेटा से Agent की जाँच:</b><ul>${details||'<li>Analysis details उपलब्ध नहीं हैं।</li>'}</ul><b>Risk / अगला कदम:</b><p>${safe(a.risk||'Confirmation आने तक trade न लें।')}</p></div>`;
+async function loadChain(){let sym=document.getElementById('symbol').value;document.getElementById('status').textContent='Agent full option-chain + trend + indicators scan कर रहा है…';try{let res=await fetch('/api/chain?symbol='+sym),d=await res.json();if(!res.ok)throw Error(d.detail||'Live data load नहीं हुआ');document.getElementById('spot').textContent=fmt(d.spot);document.getElementById('atm').textContent=fmt(d.atm);let rows=d.rows||[];document.getElementById('strikes').innerHTML=rows.map(r=>{let ce=r.CE||{},pe=r.PE||{};let cls=o=>o.signal_color==='red'?'premium-red':o.signal_color==='green'?'premium-green':'premium-neutral';return `<tr class="${Number(r.strike)===Number(d.atm)?'atm':''}"><td><b>${fmt(r.strike)}</b></td><td><span class="${cls(ce)}">₹${fmt(ce.ltp)}</span></td><td><span class="${cls(pe)}">₹${fmt(pe.ltp)}</span></td></tr>`}).join('')||'<tr><td colspan="3">Strike data unavailable</td></tr>';
+let a=d.agent||{},box=document.getElementById('agent');let buy=a.action==='BUY CE'||a.action==='BUY PE';box.className='agent'+(buy?' go':'');let details=(a.details||[]).map(x=>`<li>${safe(x)}</li>`).join('');let agents=a.agents||{};let agentCards=['agent1','agent2','agent3'].map(k=>{let z=agents[k]||{};return `<div class=\"agentmini\"><b>${safe(z.name||k)} · ${safe(z.side||'WAIT')}</b><br>${safe(z.reason||'')}</div>`}).join('');box.innerHTML=`<small>🤖 BUY-ONLY AGENT · ${sym} · ${safe(d.expiry||'')}</small><div class="signal ${buy?'green':'yellow'}">${buy?'🟢':'⏸'} ${safe(a.action||'WAIT – NO TRADE')}</div>${buy?`<p><b>Selected Strike:</b> ${fmt(a.strike)} ${safe(a.option||'')} &nbsp; <b>Premium:</b> ₹${fmt(a.ltp)}</p><p><b>Strength:</b> ${fmt(a.strength)}/100 (probability नहीं)</p><p><b>Premium movement:</b> ${fmt(a.premium_change_pct)}% &nbsp; <b>OI change:</b> ${fmt(a.doi)} &nbsp; <b>Volume:</b> ${fmt(a.volume)}</p>`:''}<div class="detail"><b>तीनों Agents की रिपोर्ट:</b>${agentCards}<b>Agent का निर्णय क्यों?</b><p>${safe(a.reason||'अभी पर्याप्त confirmation नहीं मिला।')}</p><b>पूरे डेटा से Agent की जाँच:</b><ul>${details||'<li>Analysis details उपलब्ध नहीं हैं।</li>'}</ul><b>Risk / अगला कदम:</b><p>${safe(a.risk||'Confirmation आने तक trade न लें।')}</p></div>`;
 document.getElementById('status').textContent=`${sym} · ${d.expiry} · Agent ने ${a.scanned_strikes||'—'} strikes scan किए; screen पर ${d.visible_strikes} strikes · Updated ${d.updated?new Date(d.updated).toLocaleTimeString():'—'} · ${d.note||''}`;
 }catch(e){document.getElementById('status').textContent=e.message}}
 async function installApp(){if(deferredPrompt){deferredPrompt.prompt();deferredPrompt=null}else alert('Chrome menu (⋮) → Add to Home screen / Install app')}
