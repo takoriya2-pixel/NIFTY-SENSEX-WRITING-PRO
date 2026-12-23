@@ -454,10 +454,11 @@ HTML = r"""<!doctype html><html lang="hi"><head><meta charset="utf-8"><meta name
 </style></head><body><header><h1>⚡ NIFTY SENSEX WRITING PRO</h1><small>BUY-ONLY Market Agent · Hidden full-data analysis</small></header><main>
 <div class="bar"><button class="primary" onclick="connect()">🔐 Connect Zerodha</button><span id="login" class="pill">Login status…</span></div>
 <div class="bar"><select id="symbol" onchange="loadChain()"><option>NIFTY</option><option>SENSEX</option></select><button class="primary" onclick="loadChain()">↻ Refresh</button><button onclick="installApp()">＋ Install App</button></div>
+<div class="section">🤖 आपकी BUY सलाह</div><div id="agent" class="agent"><small>BUY-ONLY MARKET AGENT</small><div class="signal yellow">WAIT – NO TRADE</div><p>Live data का इंतजार है।</p></div>
 <div class="spotbox"><div class="tile"><span>LIVE INDEX PRICE</span><b id="spot">—</b></div><div class="tile"><span>ATM STRIKE PRICE</span><b id="atm">—</b></div></div>
 <div class="section">📍 केवल ATM के 5 ऊपर और 5 नीचे Strike</div><div class="muted">CE और PE का मौजूदा premium दिखेगा। बाकी पूरा डेटा Agent अंदर analyse करेगा।</div>
 <div class="tablewrap"><table><thead><tr><th>STRIKE</th><th>CE PREMIUM</th><th>PE PREMIUM</th></tr></thead><tbody id="strikes"><tr><td colspan="3">Zerodha data का इंतजार…</td></tr></tbody></table></div>
-<div class="legend">रंग: 🔴 Writing बन रही है · 🟢 Writing कटने/Unwinding के संकेत · ⚪ स्पष्ट संकेत नहीं</div><div class="section">🤖 तीनों Agents की सहमति और सलाह</div><div id="agent" class="agent"><small>BUY-ONLY MARKET AGENT</small><div class="signal yellow">WAIT – NO TRADE</div><p>Live data का इंतजार है।</p></div>
+<div class="legend">रंग: 🔴 Writing बन रही है · 🟢 Writing कटने/Unwinding के संकेत · ⚪ स्पष्ट संकेत नहीं</div>
 <div id="status" class="status">Zerodha से connect करें।</div>
 <div class="notice">महत्वपूर्ण: Agent सभी उपलब्ध current-expiry strikes और hidden market data scan करता है। Screen पर spot, ATM ±5 strikes और CE/PE premiums दिखते हैं। तीन Agents की unanimous सहमति के बिना BUY नहीं दिखेगा। OI writing/unwinding अनुमान है, पक्का exchange classification नहीं। Greeks/IV model estimates हैं। Strength score profit की probability या accuracy नहीं है। यह dashboard order place नहीं करता।</div>
 </main><script>
