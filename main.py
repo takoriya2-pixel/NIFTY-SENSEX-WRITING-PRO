@@ -351,7 +351,7 @@ def chain(symbol: str = "NIFTY"):
         (f"Selected {chosen['side']} {chosen['strike']}: premium change {chosen['pct']}%, OI change {chosen['doi']}, volume {chosen['volume']}, buyers qty {chosen['buy_qty']}, sellers qty {chosen['sell_qty']}, estimated delta {chosen.get('greeks',{}).get('delta')}, estimated IV {chosen.get('greeks',{}).get('iv')}." if chosen else "No option passed the strict BUY filters; waiting is safer than forcing a signal.")
     ]
     agent["scanned_strikes"] = len(grouped)
-    agent["displayed_strikes"] = len(chain_rows)
+    agent["displayed_strikes"] = len(visible_strikes)
     chain_rows=[row for row in all_chain_rows if row["strike"] in visible_strikes]
     _state["last_updated"]=datetime.now().isoformat(timespec="seconds")
     return {"symbol":symbol,"expiry":expiry,"spot":spot,"atm":atm,"step":step,"visible_strikes":len(chain_rows),"rows":chain_rows,"agent":agent,
