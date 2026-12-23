@@ -87,7 +87,7 @@ def _track_signal(symbol, expiry, agent):
                     risk = max(entry - float(row['stop_loss']), entry * .01)
                     trail = max(trail, high - risk)
                 reason = None
-                if _market_now().time() >= dt_time(15, 15):
+                if _market_now().time() >= dt_time(15, 29):
                     reason = 'SQUARE_OFF'
                 elif ltp <= trail:
                     reason = 'TRAILING_STOP' if trail > float(row['stop_loss']) else 'STOP_LOSS'
@@ -766,7 +766,7 @@ def _chain(symbol):
                      "candle_5m_15m": candle_ok, "volume": volume_ok, "oi": oi_ok,
                      "premium_and_spread": premium_ok, "volatility": volatility_ok}
     now_ist = _market_now()
-    confirmations["trading_time"] = now_ist.weekday() < 5 and dt_time(9, 30) <= now_ist.time() < dt_time(15, 0)
+    confirmations["trading_time"] = now_ist.weekday() < 5 and dt_time(9, 30) <= now_ist.time() < dt_time(15, 30)
     all_confirmations = all(confirmations.values())
     if (agreed and selected_option and agent1_score >= 60 and agent2_score >= 60 and
             agent3_score >= 60 and selected_score >= 60 and combined_score >= 70 and all_confirmations):
