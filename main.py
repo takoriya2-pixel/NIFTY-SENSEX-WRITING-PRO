@@ -1,14 +1,29 @@
-import os, time, threading, logging, math, sqlite3, json
+import os, time, threading, logging, math, sqlite3, json, base64, secrets
 from contextlib import contextmanager
 from datetime import datetime, date, timedelta, time as dt_time
 from zoneinfo import ZoneInfo
 from typing import Optional
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
 from kiteconnect import KiteConnect
 
 logging.basicConfig(level=logging.INFO)
 app = FastAPI(title="NIFTY SENSEX WRITING PRO")
+
+
+@app.middleware("http")
+async def require_password(request, call_next):
+    if request.url.path != "/health":
+        password = os.getenv("DASHBOARD_PASSWORD", "")
+        if not password:
+            return Response("Set DASHBOARD_PASSWORD in Render Environment.", 503)
+        try:
+            given = base64.b64decode(request.headers.get("authorization", "")[6:]).decode().split(":", 1)[1]
+        except Exception:
+            given = ""
+        if not secrets.compare_digest(given.encode(), password.encode()):
+            return Response("Login required", 401, {"WWW-Authenticate": "Basic"})
+    return await call_next(request)
 API_KEY = os.getenv("KITE_API_KEY", "").strip()
 API_SECRET = os.getenv("KITE_API_SECRET", "").strip()
 APP_BASE_URL = os.getenv("APP_BASE_URL", "").strip().rstrip("/")
@@ -57,6 +72,9 @@ def _track_signal(symbol, expiry, agent):
         open_rows = conn.execute("SELECT * FROM signals WHERE status IN ('OPEN','TARGET_1') AND symbol=?", (symbol,)).fetchall()
         for row in open_rows:
             try:
+                if row['market_date'] < _market_today().isoformat():
+                    conn.execute("UPDATE signals SET status='UNTRACKED' WHERE id=?", (row['id'],))
+                    continue
                 quote = kite_client().ltp([row['option_symbol']]).get(row['option_symbol'], {})
                 ltp = float(quote.get('last_price') or 0)
                 if ltp <= 0:
@@ -69,7 +87,9 @@ def _track_signal(symbol, expiry, agent):
                     risk = max(entry - float(row['stop_loss']), entry * .01)
                     trail = max(trail, high - risk)
                 reason = None
-                if ltp <= trail:
+                if _market_now().time() >= dt_time(15, 15):
+                    reason = 'SQUARE_OFF'
+                elif ltp <= trail:
                     reason = 'TRAILING_STOP' if trail > float(row['stop_loss']) else 'STOP_LOSS'
                 elif ltp >= float(row['target2']):
                     reason = 'TARGET_2'
@@ -101,7 +121,11 @@ def _performance_summary():
         recent = conn.execute("SELECT id,created_at,symbol,action,strike,entry,stop_loss,target1,target2,status,exit_price,exit_reason,confidence,agent_scores FROM signals ORDER BY id DESC LIMIT 50").fetchall()
         total = sum(by_status.values())
         closed = sum(v for k,v in by_status.items() if k not in ('OPEN','TARGET_1'))
-        wins = by_status.get('TARGET_2', 0)
+        cost = float(os.getenv("COST_PCT", "1.0"))
+        pnl = [(r[0] - r[1]) / r[1] * 100 - cost for r in conn.execute("SELECT exit_price, entry FROM signals WHERE exit_price IS NOT NULL")]
+        closed = len(pnl)
+        wins = sum(x > 0 for x in pnl)
+        avg = round(sum(pnl) / closed, 2) if closed else 'N/A'
         agent_rows = conn.execute("SELECT agent_scores, status FROM signals WHERE status NOT IN ('OPEN','TARGET_1')").fetchall()
         agent_stats = {"market": {"signals": 0, "positive": 0}, "momentum": {"signals": 0, "positive": 0}, "writing": {"signals": 0, "positive": 0}}
         for row in agent_rows:
@@ -109,7 +133,7 @@ def _performance_summary():
                 scores = json.loads(row["agent_scores"] or "{}")
             except (TypeError, ValueError):
                 scores = {}
-            positive = row["status"] == "TARGET_2"
+            positive = row["status"] in ("TARGET_2", "TRAILING_STOP", "SQUARE_OFF")
             for key, label in (("market", "market"), ("momentum", "momentum"), ("writing", "writing")):
                 if label in scores:
                     agent_stats[key]["signals"] += 1
@@ -121,7 +145,7 @@ def _performance_summary():
                 "trailing_stop": by_status.get('TRAILING_STOP',0),
                 "closed": closed, "observed_win_rate_pct": round(wins/closed*100,1) if closed else None,
                 "recent": [dict(r) for r in recent],
-                "method_note": "Live paper tracking from quote polls only; not historical backtesting. Agent hit rates are observational breakdowns of signals where that agent score was recorded, not causal proof. Poll gaps/slippage can change real fills and outcomes."}
+                "method_note": f"Average net P&L per closed trade: {avg}% (assumed cost {cost}%). " + "Live paper tracking from quote polls only; not historical backtesting. Agent hit rates are observational breakdowns of signals where that agent score was recorded, not causal proof. Poll gaps/slippage can change real fills and outcomes."}
 
 
 def _market_now():
@@ -170,6 +194,8 @@ def ensure_instruments():
     for exch, wanted in [("NFO", "NIFTY"), ("BFO", "SENSEX")]:
         try:
             rows = k.instruments(exch)
+            futs = sorted((r for r in rows if r.get("name") == wanted and r.get("instrument_type") == "FUT" and expiry_text(r.get("expiry")) >= today.isoformat()), key=lambda r: expiry_text(r["expiry"]))
+            data[wanted + "_FUT"] = futs[0]["instrument_token"] if futs else None
             data[wanted] = [r for r in rows if r.get("name") == wanted and r.get("instrument_type") in ("CE", "PE") and r.get("expiry")]
         except Exception:
             logging.exception("Instrument download failed for %s", exch)
@@ -334,6 +360,15 @@ def _greeks_iv(premium, spot, strike, expiry, kind):
         return {"iv":iv*100,"delta":delta,"gamma":gamma,"theta":theta,"vega":vega}
     except Exception: return {"iv":None,"delta":None,"gamma":None,"theta":None,"vega":None}
 
+def _with_futures_volume(k, index_key, candles, start, end, interval):
+    """Index candles carry no volume, so copy it from the near-month future."""
+    name = "SENSEX" if "SENSEX" in index_key else "NIFTY"
+    token = _state["instruments"].get(name + "_FUT")
+    if not token:
+        return candles
+    vols = {c["date"]: c.get("volume") or 0 for c in k.historical_data(token, start, end, interval)}
+    return [{**c, "volume": vols.get(c["date"], 0)} for c in candles]
+
 def _get_hidden_market_context(k, index_key, spot):
     cached = _state["market_cache"].get(index_key)
     if cached and time.time() - cached["at"] < 30:
@@ -343,11 +378,13 @@ def _get_hidden_market_context(k, index_key, spot):
         q=k.quote([index_key]).get(index_key,{})
         token=q.get('instrument_token')
         if token:
-            end=_market_now(); start=end-timedelta(days=5)
+            end=_market_now(); start=end-timedelta(days=20)
             candles_raw=k.historical_data(token,start,end,'5minute',continuous=False, oi=False)
+            candles_raw=_with_futures_volume(k, index_key, candles_raw, start, end, '5minute')
             candles=_closed_candles(candles_raw, 5)
             ctx['ta']=_technical_analysis(candles); ctx['candles']=len(candles); ctx['candles5']=_chart_candles(candles,60)
             candles15_raw=k.historical_data(token,start,end,'15minute',continuous=False, oi=False)
+            candles15_raw=_with_futures_volume(k, index_key, candles15_raw, start, end, '15minute')
             candles15=_closed_candles(candles15_raw, 15)
             ctx['ta15']=_technical_analysis(candles15); ctx['candles15']=_chart_candles(candles15,60)
     except Exception:
@@ -430,8 +467,46 @@ def expiries(symbol: str = "NIFTY"):
     return {"symbol": symbol, "current_expiry": exp}
 
 
+def market_score(ta, ta15, side):
+    if not ta.get("ready") or not ta15.get("ready"):
+        return 0, ["5m/15m candle history incomplete"]
+    bullish = side == "CE"
+    score, reasons = 0, []
+    t5, t15 = ta.get("trend"), ta15.get("trend")
+    if t5 == ("BULLISH" if bullish else "BEARISH"):
+        score += 20; reasons.append("5m trend aligned")
+    if t15 == ("BULLISH" if bullish else "BEARISH"):
+        score += 20; reasons.append("15m trend aligned")
+    if ta.get("ema_bull" if bullish else "ema_bear"):
+        score += 15; reasons.append("EMA9/20/50 aligned")
+    rsi = ta.get("rsi")
+    if rsi is not None and ((bullish and 52 <= rsi <= 72) or (not bullish and 28 <= rsi <= 48)):
+        score += 10; reasons.append("RSI momentum supportive")
+    macd, macd_signal = ta.get("macd"), ta.get("macd_signal")
+    if macd is not None and macd_signal is not None and ((bullish and macd > macd_signal) or (not bullish and macd < macd_signal)):
+        score += 10; reasons.append("MACD aligned")
+    last, vwap = ta.get("last"), ta.get("vwap")
+    if last is not None and vwap is not None and ((bullish and last > vwap) or (not bullish and last < vwap)):
+        score += 10; reasons.append("price on correct side of session VWAP")
+    if ta.get("breakout") == ("UP" if bullish else "DOWN"):
+        score += 7; reasons.append("5-candle breakout confirmed")
+    if ta.get("candle_direction") == ("UP" if bullish else "DOWN"):
+        score += 3; reasons.append("latest candle direction aligned")
+    if (ta.get("volume_ratio") or 0) >= 1.15:
+        score += 5; reasons.append("5m volume above recent average")
+    # Avoid chasing directly into nearby opposing pivot zone.
+    if (not bullish and ta.get("demand_near")) or (bullish and ta.get("supply_near")):
+        score = max(0, score - 8); reasons.append("near opposing support/resistance zone")
+    return min(100, score), reasons
+
+_chain_lock = threading.Lock()
+
 @app.get("/api/chain")
 def chain(symbol: str = "NIFTY"):
+    with _chain_lock:
+        return _chain(symbol)
+
+def _chain(symbol):
     if symbol not in ("NIFTY", "SENSEX"):
         raise HTTPException(400, "Unsupported index.")
     ensure_instruments()
@@ -472,8 +547,9 @@ def chain(symbol: str = "NIFTY"):
         key=f'{r["exchange"]}:{r["tradingsymbol"]}'; q=quotes.get(key,{})
         strike=float(r.get("strike") or 0); side=r["instrument_type"]
         item=grouped.setdefault(str(strike), {"strike":strike,"CE":None,"PE":None})
-        prev=_state["last"].get(key); oi=int(q.get("oi") or 0); ltp=float(q.get("last_price") or 0); vol=int(q.get("volume") or 0)
-        same_session = bool(prev and prev.get("market_date") == _market_today().isoformat() and now - prev.get("at", 0) <= 180)
+        hist=[h for h in _state["last"].get(key, []) if now - h["at"] <= 300 and h["market_date"] == _market_today().isoformat()]
+        prev=next((h for h in reversed(hist) if now - h["at"] >= 180), None); oi=int(q.get("oi") or 0); ltp=float(q.get("last_price") or 0); vol=int(q.get("volume") or 0)
+        same_session = prev is not None
         doi=oi-prev["oi"] if same_session else None; dp=ltp-prev["ltp"] if same_session else None
         volume_delta = max(0, vol - prev.get("volume", vol)) if same_session and vol >= prev.get("volume", 0) else None
         pct=(dp/prev["ltp"]*100) if dp is not None and prev and prev["ltp"]>0 else None
@@ -492,7 +568,7 @@ def chain(symbol: str = "NIFTY"):
         else: top_pe.append((oi,strike,doi))
         if prev and pct is not None:
             observations.append({"strike":strike,"side":side,"ltp":ltp,"oi":oi,"doi":doi,"volume":vol,"volume_delta":volume_delta,"pct":pct,"dp":dp or 0,"buy_qty":buy_qty,"sell_qty":sell_qty,"spread_pct":spread_pct})
-        _state["last"][key]={"oi":oi,"ltp":ltp,"volume":vol,"at":now,"market_date":_market_today().isoformat()}
+        _state["last"][key]=hist+[{"oi":oi,"ltp":ltp,"volume":vol,"at":now,"market_date":_market_today().isoformat()}]
     maxvol_by_side = {side: max((x.get("volume_delta") or 0 for x in observations if x["side"] == side), default=0) for side in ("CE", "PE")}
     vix=market_ctx.get("vix"); ta15=market_ctx.get("ta15",{})
     trend=ta.get("trend","SIDEWAYS"); trend15=ta15.get("trend","SIDEWAYS")
@@ -554,40 +630,8 @@ def chain(symbol: str = "NIFTY"):
     expiry_multiplier = 1.20 if expiry_focus else 1.0
 
     # Agent 1: score bullish and bearish index evidence separately.
-    def market_side_score(side):
-        if not ta.get("ready") or not ta15.get("ready"):
-            return 0, ["5m/15m candle history incomplete"]
-        bullish = side == "CE"
-        score, reasons = 0, []
-        t5, t15 = ta.get("trend"), ta15.get("trend")
-        if t5 == ("BULLISH" if bullish else "BEARISH"):
-            score += 20; reasons.append("5m trend aligned")
-        if t15 == ("BULLISH" if bullish else "BEARISH"):
-            score += 20; reasons.append("15m trend aligned")
-        if ta.get("ema_bull" if bullish else "ema_bear"):
-            score += 15; reasons.append("EMA9/20/50 aligned")
-        rsi = ta.get("rsi")
-        if rsi is not None and ((bullish and 52 <= rsi <= 72) or (not bullish and 28 <= rsi <= 48)):
-            score += 10; reasons.append("RSI momentum supportive")
-        macd, macd_signal = ta.get("macd"), ta.get("macd_signal")
-        if macd is not None and macd_signal is not None and ((bullish and macd > macd_signal) or (not bullish and macd < macd_signal)):
-            score += 10; reasons.append("MACD aligned")
-        last, vwap = ta.get("last"), ta.get("vwap")
-        if last is not None and vwap is not None and ((bullish and last > vwap) or (not bullish and last < vwap)):
-            score += 10; reasons.append("price on correct side of session VWAP")
-        if ta.get("breakout") == ("UP" if bullish else "DOWN"):
-            score += 7; reasons.append("5-candle breakout confirmed")
-        if ta.get("candle_direction") == ("UP" if bullish else "DOWN"):
-            score += 3; reasons.append("latest candle direction aligned")
-        if (ta.get("volume_ratio") or 0) >= 1.15:
-            score += 5; reasons.append("5m volume above recent average")
-        # Avoid chasing directly into nearby opposing pivot zone.
-        if (not bullish and ta.get("demand_near")) or (bullish and ta.get("supply_near")):
-            score = max(0, score - 8); reasons.append("near opposing support/resistance zone")
-        return min(100, score), reasons
-
-    agent1_ce_score, agent1_ce_reasons = market_side_score("CE")
-    agent1_pe_score, agent1_pe_reasons = market_side_score("PE")
+    agent1_ce_score, agent1_ce_reasons = market_score(ta, ta15, "CE")
+    agent1_pe_score, agent1_pe_reasons = market_score(ta, ta15, "PE")
     if agent1_ce_score >= 60 and agent1_ce_score >= agent1_pe_score + 8:
         agent1_side, agent1_score, agent1_reason = "CE", agent1_ce_score, ", ".join(agent1_ce_reasons)
     elif agent1_pe_score >= 60 and agent1_pe_score >= agent1_ce_score + 8:
@@ -715,12 +759,14 @@ def chain(symbol: str = "NIFTY"):
                      selected_option and selected_option.get("volume_delta") is not None and
                      selected_option.get("volume_activity_ratio", 0) >= 0.15)
     oi_ok = bool(selected_option and (selected_option.get("unwinding") or
-                  (selected_option.get("doi") is not None and selected_option.get("doi") <= 0 and selected_option.get("pct", 0) >= .35)))
+                  (selected_option.get("doi") is not None and selected_option.get("doi") < 0 and selected_option.get("pct", 0) >= .35)))
     premium_ok = bool(selected_option and selected_option.get("pct", 0) >= .35 and selected_option.get("spread_pct") is not None and selected_option.get("spread_pct") <= 2.0)
     volatility_ok = bool(vix is not None and vix <= 30 and ta.get("atr", 0) and ta.get("atr") > 0)
     confirmations = {"trend_5m_15m": bool(multi_bull if agreed == "CE" else multi_bear),
                      "candle_5m_15m": candle_ok, "volume": volume_ok, "oi": oi_ok,
                      "premium_and_spread": premium_ok, "volatility": volatility_ok}
+    now_ist = _market_now()
+    confirmations["trading_time"] = now_ist.weekday() < 5 and dt_time(9, 30) <= now_ist.time() < dt_time(15, 0)
     all_confirmations = all(confirmations.values())
     if (agreed and selected_option and agent1_score >= 60 and agent2_score >= 60 and
             agent3_score >= 60 and selected_score >= 60 and combined_score >= 70 and all_confirmations):
@@ -746,6 +792,9 @@ def chain(symbol: str = "NIFTY"):
                  "stop_loss": dynamic_sl, "target1": dynamic_t1, "target2": dynamic_t2,
                  "trailing_stop_initial": dynamic_sl,
                  "risk_model": f"ATR/Delta/VIX-based indicative plan; risk ₹{risk_amount:.2f} per premium unit, T1 1.5R, T2 2.5R. Trail only after price advances; recalculate from actual fill."}
+        iv = (selected_option.get("greeks") or {}).get("iv")
+        if iv and vix and iv > vix * 1.5:
+            agent["risk"] = f"⚠️ Premium mehenga ho sakta hai (IV {iv:.0f}, VIX {vix:.1f}). " + agent["risk"]
     else:
         agent = {"action": "WAIT – NO TRADE", "strength": combined_score,
                  "agent_scores": {"market": agent1_score, "momentum": agent2_score, "writing": agent3_score, "option": selected_score},
@@ -833,7 +882,7 @@ HTML = r"""<!doctype html><html lang="hi"><head><meta charset="utf-8"><meta name
 :root{--bg:#09101f;--panel:#15223b;--line:#30466d;--text:#f5f7ff;--muted:#a9b8d5;--green:#38e0a2;--red:#ff657d;--gold:#ffd166;--blue:#53cfff}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at top left,#1b3157,#09101f 55%);color:var(--text);font:15px system-ui,Arial}header{padding:17px;background:linear-gradient(110deg,#17365d,#34205c,#104352);position:sticky;top:0;z-index:2}h1{font-size:20px;margin:0 0 3px}main{max-width:850px;margin:auto;padding:13px}.bar{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}button,select{border:1px solid #536b99;border-radius:10px;padding:11px;background:#25395f;color:white;font-size:14px}.primary{background:linear-gradient(110deg,#087fc4,#7048d7);border:0;font-weight:800}.pill{padding:8px 10px;border-radius:20px;background:#243858;color:#dce8ff}.agent{border:1px solid #8a7138;border-radius:17px;padding:16px;background:linear-gradient(140deg,#3c321b,#25243c);margin:14px 0;box-shadow:0 10px 28px #0005}.agent.go{background:linear-gradient(140deg,#104b43,#17365a);border-color:#38e0a2}.signal{font-size:27px;font-weight:900;margin:9px 0}.green{color:var(--green)}.yellow{color:var(--gold)}.muted{color:var(--muted);line-height:1.55}.spotbox{display:grid;grid-template-columns:1fr 1fr;gap:9px}.tile{background:#172641;border:1px solid var(--line);border-radius:13px;padding:13px}.tile span{display:block;color:var(--muted);font-size:12px}.tile b{font-size:23px}.section{font-size:16px;font-weight:850;margin:19px 0 9px}.tablewrap{overflow-x:auto;border:1px solid var(--line);border-radius:12px}table{width:100%;border-collapse:collapse;background:#111d33}th,td{text-align:center;padding:11px 7px;border-bottom:1px solid #293d60;white-space:nowrap}th{background:#24385d}.premium-red{background:#542632;color:#ffdce2;font-weight:900;border-radius:7px}.premium-green{background:#14523f;color:#c9ffeb;font-weight:900;border-radius:7px}.premium-neutral{color:#e7edff}.agentmini{background:#15233c;border:1px solid #30466d;border-radius:12px;padding:11px;margin:8px 0}.agentmini b{color:#ffd166}.legend{font-size:12px;color:var(--muted);margin:8px 0}.ce{color:#ff9bad}.pe{color:#66edbd}.atm{background:#293e65;font-weight:900}.detail{background:#15233c;border:1px solid #30466d;border-radius:12px;padding:12px;margin-top:10px;line-height:1.55}.detail ul{padding-left:20px;margin:7px 0}.status{font-size:12px;color:var(--muted);margin:12px 0}.notice{background:#342c1c;border:1px solid #8a7138;color:#ffe6a3;border-radius:12px;padding:11px;font-size:12px;line-height:1.5;margin-top:15px}@media(min-width:600px){.spotbox{grid-template-columns:1fr 1fr}}
 </style></head><body><header><h1>⚡ NIFTY SENSEX WRITING PRO</h1><small>BUY-ONLY Market Agent · Hidden full-data analysis</small></header><main>
 <div class="bar"><button class="primary" onclick="connect()">🔐 Connect Zerodha</button><span id="login" class="pill">Login status…</span></div>
-<div class="bar"><select id="symbol" onchange="loadChain()"><option>NIFTY</option><option>SENSEX</option></select><button class="primary" onclick="loadChain()">↻ Refresh</button><button onclick="installApp()">＋ Install App</button></div>
+<div class="bar"><select id="symbol" onchange="loadChain()"><option>NIFTY</option><option>SENSEX</option></select><button class="primary" onclick="loadChain()">↻ Refresh</button><a href="/report" style="color:#53cfff">📒 Daily report</a><button onclick="installApp()">＋ Install App</button></div>
 <div class="section">🤖 आपकी BUY सलाह</div><div id="agent" class="agent"><small>BUY-ONLY MARKET AGENT</small><div class="signal yellow">WAIT – NO TRADE</div><p>Live data का इंतजार है।</p></div>
 <div class="spotbox"><div class="tile"><span>LIVE INDEX PRICE</span><b id="spot">—</b></div><div class="tile"><span>ATM STRIKE PRICE</span><b id="atm">—</b></div></div>
 <div class="section">🧪 Confirmation और Confidence</div><div id="confirmations" class="detail">Live analysis का इंतजार…</div>
@@ -861,6 +910,9 @@ const REFRESH_INTERVAL_MS=10000;
 async function safeRefresh(){if(chainBusy)return;chainBusy=true;try{if(document.getElementById('login').textContent.startsWith('Zerodha connected'))await loadChain()}finally{chainBusy=false}}
 loadStatus();setInterval(safeRefresh,REFRESH_INTERVAL_MS);
 </script></body></html>"""
+
+import sys, extras
+extras.setup(app, sys.modules[__name__])
 
 @app.get("/manifest.json")
 def manifest():

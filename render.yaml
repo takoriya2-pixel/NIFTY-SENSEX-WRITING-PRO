@@ -6,7 +6,13 @@ services:
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
+    disk:
+      name: writing-pro-data
+      mountPath: /var/data
+      sizeGB: 1
     envVars:
+      - key: SIGNAL_DB_PATH
+        value: /var/data/signals.db
       - key: KITE_API_KEY
         sync: false
       - key: KITE_API_SECRET
@@ -16,4 +22,6 @@ services:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: TELEGRAM_CHAT_ID
+        sync: false
+      - key: DASHBOARD_PASSWORD
         sync: false
