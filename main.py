@@ -233,6 +233,38 @@ def _wilder_rsi(closes, period=14):
     return 100 - (100 / (1 + rs))
 
 
+def _fvg(candles, atr):
+    """Fair value gaps of the latest session, and whether the last closed candle retested one."""
+    day = lambda c: str(c.get("date"))[:10]
+    zones = []
+    for i in range(2, len(candles)):
+        a, c = candles[i-2], candles[i]
+        if day(a) != day(candles[-1]):
+            continue
+        if c["low"] - a["high"] > atr * 0.1:
+            side, bottom, top = "CE", a["high"], c["low"]
+        elif a["low"] - c["high"] > atr * 0.1:
+            side, bottom, top = "PE", c["high"], a["low"]
+        else:
+            continue
+        # A gap stops counting once a later candle closes right through it.
+        if any(x["close"] < bottom if side == "CE" else x["close"] > top for x in candles[i+1:]):
+            continue
+        zones.append({"side": side, "bottom": round(bottom, 2), "top": round(top, 2), "index": i})
+    last, signal = candles[-1], None
+    for z in reversed(zones):
+        if z["index"] == len(candles) - 1:
+            continue
+        if z["side"] == "CE" and last["low"] <= z["top"] < last["close"] and last["close"] > last["open"]:
+            signal = "CE"
+        elif z["side"] == "PE" and last["high"] >= z["bottom"] > last["close"] and last["close"] < last["open"]:
+            signal = "PE"
+        if signal:
+            break
+    latest = {s: next((z for z in reversed(zones) if z["side"] == s), None) for s in ("CE", "PE")}
+    return latest, signal
+
+
 def _technical_analysis(candles):
     """Closed-candle technical context used internally by the market agent."""
     if len(candles) < 50:
@@ -316,7 +348,8 @@ def _technical_analysis(candles):
         bullish_rejection = lower_wick >= max(body * 1.5, candle_range * .35) and c1 >= l1 + candle_range * .60
         bearish_rejection = upper_wick >= max(body * 1.5, candle_range * .35) and c1 <= l1 + candle_range * .40
         false_breakout = (h1 > prev_high and c1 <= prev_high) or (l1 < prev_low and c1 >= prev_low)
-        return {"ready": True, "last": c1, "previous": closes[-2], "ema9": ema9, "ema20": ema20, "ema50": ema50,
+        fvg_zones, fvg_side = _fvg(candles, atr)
+        return {"fvg": fvg_zones, "fvg_side": fvg_side, "ready": True, "last": c1, "previous": closes[-2], "ema9": ema9, "ema20": ema20, "ema50": ema50,
                 "ema_bull": ema_bull, "ema_bear": ema_bear, "rsi": rsi, "macd": macd, "macd_signal": sig,
                 "vwap": vwap, "atr": atr, "bb_upper": upper, "bb_lower": lower, "trend": trend,
                 "breakout": breakout, "demand": round(demand, 2), "supply": round(supply, 2),
@@ -812,6 +845,8 @@ def _chain(symbol):
         confirmations["trend_5m_15m"] = multi_bull or multi_bear
         confirmations["candle_5m_15m"] = False
     all_confirmations = all(confirmations.values())
+    volume_detail = {"r5": ta.get("volume_ratio"), "r15": ta15.get("volume_ratio"),
+                     "option": selected_option.get("volume_activity_ratio") if selected_option and selected_option.get("volume_delta") is not None else None}
     if (agreed and selected_option and agent1_score >= 60 and agent2_score >= 60 and
             agent3_score >= 60 and selected_score >= 60 and combined_score >= 70 and all_confirmations):
         entry_price = float(selected_option["ltp"])
@@ -902,10 +937,23 @@ def _chain(symbol):
     agent["scanned_strikes"]=len(grouped); agent["displayed_strikes"]=len(visible_strikes)
     chain_rows=[row for row in all_chain_rows if row["strike"] in visible_strikes]
     _state["last_updated"]=_market_now().isoformat(timespec="seconds")
-    return {"early_alert":early,"unwind":store.get(symbol),"symbol":symbol,"expiry":expiry,"spot":spot,"atm":atm,"step":step,"visible_strikes":len(chain_rows),"rows":chain_rows,"agent":agent,
+    writers = {}
+    for side, top in (("CE", top_ce), ("PE", top_pe)):
+        writers[side] = []
+        near = lambda k: abs(k - spot) <= 500
+        picked = [t[1] for t in sorted(top, key=lambda t: t[0], reverse=True) if near(t[1])][:3]
+        picked += [v["strike"] for v in grouped.values() if abs(v["strike"] - atm) <= step * 2 and v.get(side)]
+        for strike in sorted(set(picked)):
+            row = next((v for v in grouped.values() if v["strike"] == strike), None)
+            opt = row.get(side) if row else None
+            if not opt:
+                continue
+            oi, doi = opt["oi"], opt["doi"]
+            writers[side].append({"strike": strike, "oi": oi, "doi": doi, "ltp": opt["ltp"], "dp": opt["premium_change"]})
+    return {"writers":writers,"volume_detail":volume_detail,"early_alert":early,"unwind":store.get(symbol),"symbol":symbol,"expiry":expiry,"spot":spot,"atm":atm,"step":step,"visible_strikes":len(chain_rows),"rows":chain_rows,"agent":agent,
             "top_ce_writing":sorted(top_ce,reverse=True)[:3],"top_pe_writing":sorted(top_pe,reverse=True)[:3],"fresh_ce_writing":fresh_ce,"fresh_pe_writing":fresh_pe,"quick_move_watch":quick_watch,
             "writing_summary":{"call_pressure":ce_write_pressure,"put_pressure":pe_write_pressure,"call_unwinding":ce_unwind_pressure,"put_unwinding":pe_unwind_pressure,"expiry_focus":expiry_focus,"expiry_weekday":expiry_weekday,"expiry_schedule_note":expiry_schedule_note},
-            "market_context":{"trend_5m":trend,"trend_15m":trend15,"demand":ta.get("demand"),"supply":ta.get("supply"),"demand_near":ta.get("demand_near"),"supply_near":ta.get("supply_near"),"breakout":ta.get("breakout"),"rsi_5m":ta.get("rsi"),"macd_5m":ta.get("macd"),"macd_signal_5m":ta.get("macd_signal"),"ema9_5m":ta.get("ema9"),"ema20_5m":ta.get("ema20"),"ema50_5m":ta.get("ema50"),"vwap_5m":ta.get("vwap"),"atr_5m":ta.get("atr"),"bb_upper_5m":ta.get("bb_upper"),"bb_lower_5m":ta.get("bb_lower"),"volume_ratio_5m":ta.get("volume_ratio"),"volume_ratio_15m":ta15.get("volume_ratio"),
+            "market_context":{"fvg":ta.get("fvg"),"fvg_side":ta.get("fvg_side"),"trend_5m":trend,"trend_15m":trend15,"demand":ta.get("demand"),"supply":ta.get("supply"),"demand_near":ta.get("demand_near"),"supply_near":ta.get("supply_near"),"breakout":ta.get("breakout"),"rsi_5m":ta.get("rsi"),"macd_5m":ta.get("macd"),"macd_signal_5m":ta.get("macd_signal"),"ema9_5m":ta.get("ema9"),"ema20_5m":ta.get("ema20"),"ema50_5m":ta.get("ema50"),"vwap_5m":ta.get("vwap"),"atr_5m":ta.get("atr"),"bb_upper_5m":ta.get("bb_upper"),"bb_lower_5m":ta.get("bb_lower"),"volume_ratio_5m":ta.get("volume_ratio"),"volume_ratio_15m":ta15.get("volume_ratio"),
                             "volume_spike_5m":ta.get("volume_spike"),"volume_spike_15m":ta15.get("volume_spike"),
                             "candle_pattern_5m":ta.get("candle_pattern"),"candle_pattern_15m":ta15.get("candle_pattern"),
                             "false_breakout_5m":ta.get("false_breakout"),"bullish_rejection_5m":ta.get("bullish_rejection"),
@@ -948,13 +996,15 @@ HTML = r"""<!doctype html><html lang="hi"><head><meta charset="utf-8"><meta name
 <div class="notice">महत्वपूर्ण: Agent सभी उपलब्ध current-expiry strikes और hidden market data scan करता है। Screen पर spot, ATM ±5 strikes और CE/PE premiums दिखते हैं। तीन Agents और trend/candle/volume/OI/premium/volatility confirmations के बिना BUY नहीं दिखेगा। Dynamic risk levels ATR/Delta/VIX estimates हैं। OI writing/unwinding अनुमान है, पक्का exchange classification नहीं। Performance panel live paper-signal tracking है, historical backtest नहीं; observed hit rate भविष्य की accuracy की गारंटी नहीं। यह dashboard order place नहीं करता।</div>
 </main><script>
 let deferredPrompt=null;window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();deferredPrompt=e});function connect(){location.href='/login'}
-async function loadStatus(){try{let s=await(await fetch('/api/status')).json();document.getElementById('login').textContent=s.logged_in?'Zerodha connected: '+(s.user||'OK'):'Not connected';if(s.logged_in)loadChain()}catch(e){document.getElementById('login').textContent='Server not ready'}}
+async function pickExpiryIndex(){try{let today=new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Kolkata'});for(let n of ['SENSEX','NIFTY']){let e=await(await fetch('/api/expiries?symbol='+n)).json();if(e.current_expiry===today){let sel=document.getElementById('symbol');sel.value=n;for(let o of sel.options)o.disabled=o.value!==n;return}}}catch(e){}}
+async function loadStatus(){try{let s=await(await fetch('/api/status')).json();document.getElementById('login').textContent=s.logged_in?'Zerodha connected: '+(s.user||'OK'):'Not connected';if(s.logged_in){await pickExpiryIndex();loadChain()}}catch(e){document.getElementById('login').textContent='Server not ready'}}
 function fmt(v){return v===null||v===undefined?'—':Number(v).toLocaleString('en-IN',{maximumFractionDigits:2})}
+function volLines(v){let line=(n,x,m)=>`${n}: <b>${x===null||x===undefined?'—':fmt(x)}</b> (कम से कम ${m}) ${x===null||x===undefined?'':x>=m?'✅':'❌'}`;return `<p><b>Volume के numbers</b><br>${line('5 मिनट',v.r5,1)}<br>${line('15 मिनट',v.r15,0.8)}<br>${line('चुना हुआ option',v.option,0.15)}</p>`}
 function safe(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 async function loadChain(){let sym=document.getElementById('symbol').value;document.getElementById('status').textContent='Agent full option-chain + trend + indicators scan कर रहा है…';try{let res=await fetch('/api/chain?symbol='+sym),d=await res.json();if(!res.ok)throw Error(d.detail||'Live data load नहीं हुआ');document.getElementById('spot').textContent=fmt(d.spot);document.getElementById('atm').textContent=fmt(d.atm);let rows=d.rows||[];let top=(t,l,k)=>`<p><b>${t} (कुल OI)</b><br>${(l||[]).map(x=>`${fmt(x[1])} ${k} · OI ${fmt(x[0])} · बदलाव ${fmt(x[2])}`).join('<br>')||'—'}</p>`,fresh=(t,l,k)=>`<p><b>${t} (पिछले 3–5 मिनट)</b><br>${(l||[]).map(x=>`${fmt(x.strike)} ${k} · ₹${fmt(x.ltp)} · OI +${fmt(x.doi)}`).join('<br>')||'अभी कोई नहीं'}</p>`;document.getElementById('walls').innerHTML=top('CALL writing',d.top_ce_writing,'CE')+top('PUT writing',d.top_pe_writing,'PE')+fresh('नई CALL writing',d.fresh_ce_writing,'CE')+fresh('नई PUT writing',d.fresh_pe_writing,'PE');let u=d.unwind;let list=(t,l,k)=>`<p><b>${t}</b><br>${l.map(x=>`${fmt(x.strike)} ${k} · ₹${fmt(x.ltp)} · premium +${fmt(x.pct)}% · OI ${fmt(x.doi)}`).join('<br>')||'अभी कोई नहीं'}</p>`;document.getElementById('unwind').innerHTML=u&&u.expiry===d.expiry?`<small>आखिरी संकेत: ${safe(u.at)} (पिछले 3–5 मिनट का बदलाव)</small>${list('CALL writing कट रही',u.ce,'CE')}${list('PUT writing कट रही',u.pe,'PE')}`:'अभी कोई unwinding संकेत नहीं';document.getElementById('strikes').innerHTML=rows.map(r=>{let ce=r.CE||{},pe=r.PE||{};let cls=o=>o.signal_color==='red'?'premium-red':o.signal_color==='green'?'premium-green':'premium-neutral';return `<tr class="${Number(r.strike)===Number(d.atm)?'atm':''}"><td><b>${fmt(r.strike)}</b></td><td><span class="${cls(ce)}">₹${fmt(ce.ltp)}</span></td><td><span class="${cls(pe)}">₹${fmt(pe.ltp)}</span></td></tr>`}).join('')||'<tr><td colspan="3">Strike data unavailable</td></tr>';
 let a=d.agent||{},box=document.getElementById('agent');let buy=a.action==='BUY CE'||a.action==='BUY PE';
-let cf=a.confirmations||{};document.getElementById('confirmations').innerHTML=`<b>Confidence: ${fmt(a.strength||0)}/100</b><p class="muted">${safe(a.confidence_label||'Rule-based score; not win probability')}</p><div>${Object.entries(cf).map(([k,v])=>`<span class="pill">${safe(k.replaceAll('_',' '))}: ${v?'✅ PASS':'⏸ WAIT'}</span>`).join(' ')||'Confirmation data unavailable'}</div><p class="muted">Missing: ${safe((a.missing_confirmations||[]).join(', ')||'None')}</p>`;
-loadPerformance();let mc=d.market_context||{};let trend=mc.trend_5m||'UNCERTAIN';let trend15=mc.trend_15m||'UNCERTAIN';box.className='agent'+(buy?' go':'');box.innerHTML=`<small>BUY-ONLY SIGNAL · ${sym} · ${safe(d.expiry||'')}</small><div class="signal ${buy?'green':'yellow'}">${buy?'🟢':'⏸'} ${safe(a.action||'WAIT – NO TRADE')}</div>${buy?`<p><b>Option:</b> ${fmt(a.strike)} ${safe(a.option||'')} &nbsp; <b>Entry premium:</b> ₹${fmt(a.entry??a.ltp)}</p><div class="spotbox"><div class="tile"><span>STOP LOSS</span><b>₹${fmt(a.stop_loss)}</b></div><div class="tile"><span>TARGET 1</span><b>₹${fmt(a.target1)}</b></div><div class="tile"><span>TARGET 2</span><b>₹${fmt(a.target2)}</b></div><div class="tile"><span>RISK PLAN</span><b style="font-size:14px">ATR + Delta + VIX</b></div></div><p class="muted">${safe(a.risk_model||'Indicative premium-based levels. Verify live fill and spread.')}</p>`:''}${!buy&&d.early_alert?`<div class="detail"><b class="yellow">⚠️ EARLY ALERT: ${safe(d.early_alert.side)} की तरफ़</b><p>5 मिनट close ${fmt(d.early_alert.close)}, level ${fmt(d.early_alert.level)} टूटा (${safe(d.early_alert.at)})। यह BUY signal नहीं है, false हो सकता है।</p></div>`:''}<div class="detail"><b>Market Trend</b><p>5 मिनट: <b>${safe(trend)}</b> &nbsp; | &nbsp; 15 मिनट: <b>${safe(trend15)}</b></p><b>Signal का सार</b><p>${safe(a.reason||'तीनों analysis checks में एक दिशा की पर्याप्त पुष्टि नहीं मिली।')}</p><b>जोखिम सूचना</b><p>${safe(a.risk||'Confirmation आने तक trade न लें।')}</p></div>`;
+let cf=a.confirmations||{};document.getElementById('confirmations').innerHTML=`<b>Confidence: ${fmt(a.strength||0)}/100</b><p class="muted">${safe(a.confidence_label||'Rule-based score; not win probability')}</p><div>${Object.entries(cf).map(([k,v])=>`<span class="pill">${safe(k.replaceAll('_',' '))}: ${v?'✅ PASS':'⏸ WAIT'}</span>`).join(' ')||'Confirmation data unavailable'}</div><p class="muted">Missing: ${safe((a.missing_confirmations||[]).join(', ')||'None')}</p>${volLines(d.volume_detail||{})}`;
+loadPerformance();let mc=d.market_context||{};let trend=mc.trend_5m||'UNCERTAIN';let trend15=mc.trend_15m||'UNCERTAIN';box.className='agent'+(buy?' go':'');box.innerHTML=`<small>BUY-ONLY SIGNAL · ${sym} · ${safe(d.expiry||'')}</small><div class="signal ${buy?'green':'yellow'}">${buy?'🟢':'⏸'} ${safe(a.action||'WAIT – NO TRADE')}</div>${buy?`<p><b>Option:</b> ${fmt(a.strike)} ${safe(a.option||'')} &nbsp; <b>Entry premium:</b> ₹${fmt(a.entry??a.ltp)}</p><div class="spotbox"><div class="tile"><span>STOP LOSS</span><b>₹${fmt(a.stop_loss)}</b></div><div class="tile"><span>TARGET 1</span><b>₹${fmt(a.target1)}</b></div><div class="tile"><span>TARGET 2</span><b>₹${fmt(a.target2)}</b></div><div class="tile"><span>RISK PLAN</span><b style="font-size:14px">ATR + Delta + VIX</b></div></div><p class="muted">${safe(a.risk_model||'Indicative premium-based levels. Verify live fill and spread.')}</p>`:''}${!buy&&d.early_alert?`<div class="detail"><b class="yellow">⚠️ EARLY ALERT: ${safe(d.early_alert.side)} की तरफ़</b><p>5 मिनट close ${fmt(d.early_alert.close)}, level ${fmt(d.early_alert.level)} टूटा (${safe(d.early_alert.at)})। यह BUY signal नहीं है, false हो सकता है।</p></div>`:''}<div class="detail"><b>Market Trend</b><p>5 मिनट: <b>${safe(trend)}</b> &nbsp; | &nbsp; 15 मिनट: <b>${safe(trend15)}</b></p><b>FVG (5 मिनट)</b><p>Bullish zone: ${mc.fvg&&mc.fvg.CE?fmt(mc.fvg.CE.bottom)+' – '+fmt(mc.fvg.CE.top):'कोई नहीं'}<br>Bearish zone: ${mc.fvg&&mc.fvg.PE?fmt(mc.fvg.PE.bottom)+' – '+fmt(mc.fvg.PE.top):'कोई नहीं'}<br>Retest: <b>${mc.fvg_side?safe(mc.fvg_side)+' की तरफ़':'अभी नहीं'}</b></p><b>Signal का सार</b><p>${safe(a.reason||'तीनों analysis checks में एक दिशा की पर्याप्त पुष्टि नहीं मिली।')}</p><b>जोखिम सूचना</b><p>${safe(a.risk||'Confirmation आने तक trade न लें।')}</p></div>`;
 document.getElementById('status').textContent=`${sym} · ${d.expiry} · Agent ने ${a.scanned_strikes||'—'} strikes scan किए; screen पर ${d.visible_strikes} strikes · Updated ${d.updated?new Date(d.updated).toLocaleTimeString():'—'} · ${d.note||''}`;
 }catch(e){document.getElementById('status').textContent=e.message}}
 async function loadPerformance(){try{let p=await(await fetch('/api/performance')).json();document.getElementById('performance').innerHTML=`<b>Total recorded:</b> ${p.total} · <b>Open:</b> ${p.open}<br><b>Target 1:</b> ${p.target1} · <b>Target 2:</b> ${p.target2} · <b>Stop Loss:</b> ${p.stop_loss}<br><b>Observed hit rate:</b> ${p.observed_win_rate_pct===null?'Not enough closed records':p.observed_win_rate_pct+'%'}<p class="muted">${safe(p.method_note||'')}</p><b>Agent-wise observed results</b><p>${Object.entries(p.agent_stats||{}).map(([k,v])=>`${safe(k)}: ${v.signals} closed · ${v.observed_hit_rate_pct===null?'N/A':v.observed_hit_rate_pct+'%'}`).join(' | ')}</p><div class="tablewrap"><table><thead><tr><th>Date</th><th>Signal</th><th>Strike</th><th>Status</th><th>Confidence</th></tr></thead><tbody>${(p.recent||[]).map(x=>`<tr><td>${safe(x.created_at)}</td><td>${safe(x.symbol+' '+x.action)}</td><td>${fmt(x.strike)}</td><td>${safe(x.status)}</td><td>${fmt(x.confidence)}</td></tr>`).join('')}</tbody></table></div>`}catch(e){document.getElementById('performance').textContent='Performance data unavailable'}}
